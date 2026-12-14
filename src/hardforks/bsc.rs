@@ -8,7 +8,8 @@ use revm::primitives::hardfork::SpecId;
 hardfork!(
     /// The name of a bsc hardfork.
     ///
-    /// When building a list of hardforks for a chain, it's still expected to mix with [`EthereumHardfork`].
+    /// When building a list of hardforks for a chain, it's still expected to mix with
+    /// [`EthereumHardfork`].
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Default)]
     BscHardfork {
@@ -71,6 +72,8 @@ hardfork!(
         Mendel,
         /// BSC `Pasteur` hardfork - sequenced immediately after Mendel
         Pasteur,
+        /// BSC `Jenner` hardfork - sequenced immediately after Pasteur
+        Jenner,
     }
 );
 
@@ -103,25 +106,40 @@ impl BscHardfork {
             (Self::Hertz.boxed(), ForkCondition::Block(31302048)),
             (Self::HertzFix.boxed(), ForkCondition::Block(34140700)),
             (EthereumHardfork::Shanghai.boxed(), ForkCondition::Timestamp(1705996800)), /* 2024-01-23 08:00:00 AM UTC */
-            (Self::Kepler.boxed(), ForkCondition::Timestamp(1705996800)), /* 2024-01-23 08:00:00 AM UTC */
-            (Self::Feynman.boxed(), ForkCondition::Timestamp(1713419340)), /* 2024-04-18 05:49:00 AM UTC */
+            (Self::Kepler.boxed(), ForkCondition::Timestamp(1705996800)), /* 2024-01-23 08:00:00
+                                                                           * AM UTC */
+            (Self::Feynman.boxed(), ForkCondition::Timestamp(1713419340)), /* 2024-04-18
+                                                                            * 05:49:00 AM UTC */
             (Self::FeynmanFix.boxed(), ForkCondition::Timestamp(1713419340)), /* 2024-04-18 05:49:00 AM UTC */
             (EthereumHardfork::Cancun.boxed(), ForkCondition::Timestamp(1718863500)), /* 2024-06-20 06:05:00 AM UTC */
-            (Self::Cancun.boxed(), ForkCondition::Timestamp(1718863500)), /* 2024-06-20 06:05:00 AM UTC */
-            (Self::Haber.boxed(), ForkCondition::Timestamp(1718863500)), /* 2024-06-20 06:05:00 AM UTC */
-            (Self::Tycho.boxed(), ForkCondition::Timestamp(1718863500)), /* 2024-06-20 06:05:00 AM UTC - Tycho hardfork with blob transactions */
+            (Self::Cancun.boxed(), ForkCondition::Timestamp(1718863500)), /* 2024-06-20 06:05:00
+                                                                           * AM UTC */
+            (Self::Haber.boxed(), ForkCondition::Timestamp(1718863500)), /* 2024-06-20 06:05:00
+                                                                          * AM UTC */
+            (Self::Tycho.boxed(), ForkCondition::Timestamp(1718863500)), /* 2024-06-20 06:05:00
+                                                                          * AM UTC - Tycho
+                                                                          * hardfork with blob
+                                                                          * transactions */
             (Self::HaberFix.boxed(), ForkCondition::Timestamp(1727316120)), /* 2024-09-26 02:02:00 AM UTC */
             (Self::Bohr.boxed(), ForkCondition::Timestamp(1727317200)),     /* 2024-09-26
                                                                              * 02:20:00
                                                                              * AM UTC */
             (EthereumHardfork::Prague.boxed(), ForkCondition::Timestamp(1742436600)), /* 2025-03-20 02:10:00 AM UTC */
-            (Self::Pascal.boxed(), ForkCondition::Timestamp(1742436600)), /* 2025-03-20 02:10:00 AM UTC - deployed with Prague */
-            (Self::Lorentz.boxed(), ForkCondition::Timestamp(1745903100)), /* 2025-04-29 05:05:00 AM UTC */
-            (Self::Maxwell.boxed(), ForkCondition::Timestamp(1751250600)), /* 2025-06-30 02:30:00 AM UTC */
-            (Self::Fermi.boxed(), ForkCondition::Timestamp(1768357800)), /* 2026-01-14 02:30:00 AM UTC */
+            (Self::Pascal.boxed(), ForkCondition::Timestamp(1742436600)), /* 2025-03-20 02:10:00
+                                                                           * AM UTC - deployed
+                                                                           * with Prague */
+            (Self::Lorentz.boxed(), ForkCondition::Timestamp(1745903100)), /* 2025-04-29
+                                                                            * 05:05:00 AM UTC */
+            (Self::Maxwell.boxed(), ForkCondition::Timestamp(1751250600)), /* 2025-06-30
+                                                                            * 02:30:00 AM UTC */
+            (Self::Fermi.boxed(), ForkCondition::Timestamp(1768357800)), /* 2026-01-14 02:30:00
+                                                                          * AM UTC */
             (Self::Osaka.boxed(), ForkCondition::Timestamp(1777343400)),
             (Self::Mendel.boxed(), ForkCondition::Timestamp(1777343400)),
-            (Self::Pasteur.boxed(), ForkCondition::Timestamp(1787625000)), /* 2026-08-25 02:30:00 AM UTC */
+            (Self::Pasteur.boxed(), ForkCondition::Timestamp(1787625000)), /* 2026-08-25
+                                                                            * 02:30:00 AM UTC */
+            // Jenner: 2026-12-08 02:30:00 UTC.
+            (Self::Jenner.boxed(), ForkCondition::Timestamp(1796697000)),
         ])
     }
 
@@ -161,7 +179,9 @@ impl BscHardfork {
             (Self::Haber.boxed(), ForkCondition::Timestamp(1716962820)),
             (Self::HaberFix.boxed(), ForkCondition::Timestamp(1719986788)),
             (Self::Bohr.boxed(), ForkCondition::Timestamp(1724116996)),
-            (Self::Tycho.boxed(), ForkCondition::Timestamp(1713330442)), /* 2024-04-17 05:07:22 AM UTC - Tycho testnet */
+            (Self::Tycho.boxed(), ForkCondition::Timestamp(1713330442)), /* 2024-04-17 05:07:22
+                                                                          * AM UTC - Tycho
+                                                                          * testnet */
             (EthereumHardfork::Prague.boxed(), ForkCondition::Timestamp(1740452880)),
             (Self::Pascal.boxed(), ForkCondition::Timestamp(1740452880)),
             (Self::Lorentz.boxed(), ForkCondition::Timestamp(1744097580)),
@@ -169,7 +189,10 @@ impl BscHardfork {
             (Self::Fermi.boxed(), ForkCondition::Timestamp(1762741500)),
             (Self::Osaka.boxed(), ForkCondition::Timestamp(1774319400)),
             (Self::Mendel.boxed(), ForkCondition::Timestamp(1774319400)),
-            (Self::Pasteur.boxed(), ForkCondition::Timestamp(1784601000)), /* 2026-07-21 02:30:00 AM UTC */
+            (Self::Pasteur.boxed(), ForkCondition::Timestamp(1784601000)), /* 2026-07-21
+                                                                            * 02:30:00 AM UTC */
+            (Self::Jenner.boxed(), ForkCondition::Timestamp(1793241000)), /* 2026-10-29 02:30:00
+                                                                           * AM UTC */
         ])
     }
 
@@ -226,6 +249,8 @@ impl BscHardfork {
             // re-arms the transition to verify the fix on qanet.
             // Must stay equal to geth's `--override.pasteur` on this cluster.
             (Self::Pasteur.boxed(), ForkCondition::Timestamp(1785920400)),
+            // Jenner: 2026-10-05 05:00:00 UTC (13:00:00 UTC+8).
+            (Self::Jenner.boxed(), ForkCondition::Timestamp(1791176400)),
         ])
     }
 
@@ -254,32 +279,35 @@ where
 impl From<BscHardfork> for SpecId {
     fn from(spec: BscHardfork) -> Self {
         match spec {
-            BscHardfork::Frontier
-            | BscHardfork::Ramanujan
-            | BscHardfork::Niels
-            | BscHardfork::MirrorSync
-            | BscHardfork::Bruno
-            | BscHardfork::Euler
-            | BscHardfork::Gibbs
-            | BscHardfork::Nano
-            | BscHardfork::Moran
-            | BscHardfork::Planck
-            | BscHardfork::Luban
-            | BscHardfork::Plato => SpecId::MUIR_GLACIER,
+            BscHardfork::Frontier |
+            BscHardfork::Ramanujan |
+            BscHardfork::Niels |
+            BscHardfork::MirrorSync |
+            BscHardfork::Bruno |
+            BscHardfork::Euler |
+            BscHardfork::Gibbs |
+            BscHardfork::Nano |
+            BscHardfork::Moran |
+            BscHardfork::Planck |
+            BscHardfork::Luban |
+            BscHardfork::Plato => SpecId::ISTANBUL,
             BscHardfork::Hertz | BscHardfork::HertzFix => SpecId::LONDON,
             BscHardfork::Kepler | BscHardfork::Feynman | BscHardfork::FeynmanFix => {
                 SpecId::SHANGHAI
             }
-            BscHardfork::Cancun
-            | BscHardfork::Haber
-            | BscHardfork::HaberFix
-            | BscHardfork::Bohr
-            | BscHardfork::Tycho => SpecId::CANCUN,
-            BscHardfork::Pascal
-            | BscHardfork::Lorentz
-            | BscHardfork::Maxwell
-            | BscHardfork::Fermi => SpecId::PRAGUE,
-            BscHardfork::Osaka | BscHardfork::Mendel | BscHardfork::Pasteur => SpecId::OSAKA,
+            BscHardfork::Cancun |
+            BscHardfork::Haber |
+            BscHardfork::HaberFix |
+            BscHardfork::Bohr |
+            BscHardfork::Tycho => SpecId::CANCUN,
+            BscHardfork::Pascal |
+            BscHardfork::Lorentz |
+            BscHardfork::Maxwell |
+            BscHardfork::Fermi => SpecId::PRAGUE,
+            BscHardfork::Osaka |
+            BscHardfork::Mendel |
+            BscHardfork::Pasteur |
+            BscHardfork::Jenner => SpecId::OSAKA,
         }
     }
 }
@@ -324,6 +352,7 @@ mod tests {
         let qanet = BscHardfork::bsc_qanet();
         const OSAKA_MENDEL: u64 = 1785897000; // 2026-08-05 02:30:00 UTC
         const PASTEUR: u64 = 1785920400; // 2026-08-05 09:00:00 UTC
+        const JENNER: u64 = 1791176400; // 2026-10-05 05:00:00 UTC (13:00:00 UTC+8)
 
         // Osaka and Mendel activated together at 2026-08-05 02:30:00 AM UTC.
         for fork in [BscHardfork::Osaka, BscHardfork::Mendel] {
@@ -347,6 +376,17 @@ mod tests {
             qanet.fork(BscHardfork::Mendel).active_at_timestamp(PASTEUR),
             "Mendel must already be active when Pasteur activates"
         );
+
+        let jenner = qanet.fork(BscHardfork::Jenner);
+        assert_eq!(jenner, ForkCondition::Timestamp(JENNER));
+        const _: () = assert!(JENNER > PASTEUR);
+        assert!(
+            qanet.fork(BscHardfork::Pasteur).active_at_timestamp(JENNER),
+            "Pasteur must already be active when Jenner activates"
+        );
+        assert!(!jenner.active_at_timestamp(JENNER - 1));
+        assert!(jenner.active_at_timestamp(JENNER));
+        assert!(jenner.active_at_timestamp(JENNER + 1));
 
         // Fermi precedes the whole group.
         assert!(
@@ -375,6 +415,104 @@ mod tests {
         // At/after Pasteur's timestamp, it resolves to Pasteur.
         assert_eq!(
             revm_spec_by_timestamp_and_block_number(spec.clone(), pasteur_time, block),
+            BscHardfork::Pasteur
+        );
+    }
+
+    #[test]
+    fn test_jenner_is_sequenced_after_pasteur() {
+        // Derived ordering must place Jenner (BEP-706) right after Pasteur so that
+        // `spec >= BscHardfork::Jenner` is the highest dispatcher check
+        // (mirrors go-bsc: Jenner sits between Pasteur and the far-future upstream forks).
+        assert!(BscHardfork::Jenner > BscHardfork::Pasteur);
+        assert!(BscHardfork::Jenner > BscHardfork::Mendel);
+        assert!(BscHardfork::Jenner > BscHardfork::Osaka);
+        // Jenner adds a BSC-only precompile; it introduces no new EVM rule set.
+        assert_eq!(SpecId::from(BscHardfork::Jenner), SpecId::OSAKA);
+    }
+
+    #[test]
+    fn test_jenner_scheduled_on_testnet() {
+        // Chapel JennerTime matches go-bsc: 2026-10-29 02:30:00 AM UTC (1793241000).
+        assert_eq!(
+            BscHardfork::bsc_testnet().fork(BscHardfork::Jenner),
+            ForkCondition::Timestamp(1793241000),
+            "Jenner should activate on testnet at its announced timestamp"
+        );
+    }
+
+    #[test]
+    fn test_jenner_scheduled_on_mainnet() {
+        // Mainnet JennerTime matches go-bsc: 2026-12-08 02:30:00 AM UTC (1796697000).
+        assert_eq!(
+            BscHardfork::bsc_mainnet().fork(BscHardfork::Jenner),
+            ForkCondition::Timestamp(1796697000),
+            "Jenner should activate on mainnet at its announced timestamp"
+        );
+    }
+
+    #[test]
+    fn test_jenner_not_scheduled_on_local() {
+        assert_eq!(BscHardfork::bsc_local().fork(BscHardfork::Jenner), ForkCondition::Never);
+    }
+
+    #[test]
+    fn test_is_jenner_activation_boundary() {
+        use crate::hardforks::BscHardforks;
+
+        // Mirrors go-bsc TestIsJenner: exactly at JennerTime -> active; one second
+        // before -> inactive; one second after -> active.
+        let jenner_time = 1_790_000_000u64;
+        let mut cs = bsc_mainnet();
+        cs.hardforks.insert(BscHardfork::Jenner, ForkCondition::Timestamp(jenner_time));
+        let spec = crate::chainspec::BscChainSpec::from(cs);
+
+        let block = 50_000_000; // well past London activation (31302048)
+        assert!(!spec.is_jenner_active_at_timestamp(block, jenner_time - 1));
+        assert!(spec.is_jenner_active_at_timestamp(block, jenner_time));
+        assert!(spec.is_jenner_active_at_timestamp(block, jenner_time + 1));
+
+        // The convention shared by every timestamp fork helper: inert before London.
+        let pre_london_block = 1_000;
+        assert!(!spec.is_jenner_active_at_timestamp(pre_london_block, jenner_time));
+
+        // Transition helper: first block whose timestamp crosses the boundary.
+        assert!(spec.is_jenner_transition_at_timestamp(block, jenner_time, jenner_time - 1));
+        assert!(!spec.is_jenner_transition_at_timestamp(block, jenner_time + 1, jenner_time));
+        assert!(!spec.is_jenner_transition_at_timestamp(block, jenner_time - 1, jenner_time - 2));
+    }
+
+    #[test]
+    fn test_jenner_resolves_at_its_timestamp() {
+        use crate::node::evm::config::revm_spec_by_timestamp_and_block_number;
+
+        // Give Jenner a concrete activation just after Pasteur (1787625000 on mainnet).
+        let jenner_time = 1_787_625_000 + 1_000;
+        let mut cs = bsc_mainnet();
+        cs.hardforks.insert(BscHardfork::Jenner, ForkCondition::Timestamp(jenner_time));
+        let spec = crate::chainspec::BscChainSpec::from(cs);
+
+        let block = 50_000_000; // well past London activation (31302048)
+
+        // Just before Jenner, the latest fork is still Pasteur.
+        assert_eq!(
+            revm_spec_by_timestamp_and_block_number(spec.clone(), jenner_time - 1, block),
+            BscHardfork::Pasteur
+        );
+        // At/after Jenner's timestamp, it resolves to Jenner.
+        assert_eq!(
+            revm_spec_by_timestamp_and_block_number(spec.clone(), jenner_time, block),
+            BscHardfork::Jenner
+        );
+        // The built-in mainnet schedule still resolves to Pasteur at these timestamps,
+        // before its Jenner activation.
+        let plain = crate::chainspec::BscChainSpec::from(bsc_mainnet());
+        assert_eq!(
+            revm_spec_by_timestamp_and_block_number(plain.clone(), jenner_time, block),
+            BscHardfork::Pasteur
+        );
+        assert_eq!(
+            revm_spec_by_timestamp_and_block_number(plain, jenner_time - 1, block),
             BscHardfork::Pasteur
         );
     }

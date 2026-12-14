@@ -18,7 +18,7 @@ pub fn bsc_mainnet() -> ChainSpec {
         hardforks: BscHardfork::bsc_mainnet(),
         deposit_contract: None,
         base_fee_params: BaseFeeParamsKind::Constant(BaseFeeParams::new(1, 1)),
-        prune_delete_limit: 3500,
+        prune_delete_limit: super::BSC_PRUNE_DELETE_LIMIT,
         genesis_header: SealedHeader::new(
             make_genesis_header(&genesis, &hardforks),
             BlockHash::from_str(
@@ -44,7 +44,8 @@ mod tests {
     fn can_create_forkid() {
         let b = hex::decode("098d24ac").unwrap();
         let expected = [b[0], b[1], b[2], b[3]];
-        // The next fork after head() (timestamp 1751250600, which is Maxwell fork) is Fermi at 1768357800
+        // The next fork after head() (timestamp 1751250600, which is Maxwell fork) is Fermi at
+        // 1768357800
         let expected_f_id = ForkId { hash: ForkHash(expected), next: 1768357800 };
 
         let fork_id = bsc_mainnet().fork_id(&head());

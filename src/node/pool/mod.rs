@@ -1,39 +1,38 @@
 use std::sync::{
-    Arc,
     atomic::{AtomicBool, Ordering},
+    Arc,
 };
 
 use alloy_consensus::{BlockHeader, Transaction};
-use alloy_eips::merge::EPOCH_SLOTS;
-use reth::api::FullNodeTypes;
-use reth::api::{NodePrimitives, NodeTypes};
-use reth::builder::{
-    components::{create_blob_store_with_cache, PoolBuilder, TxPoolBuilder},
-    BuilderContext,
+use alloy_eips::{eip4844::BLOB_TX_MIN_BLOB_GASPRICE, merge::EPOCH_SLOTS};
+use reth::{
+    api::{FullNodeTypes, NodePrimitives, NodeTypes},
+    builder::{
+        components::{create_blob_store_with_cache, PoolBuilder, TxPoolBuilder},
+        BuilderContext,
+    },
 };
 use reth_chainspec::{EthChainSpec, EthereumHardforks, ForkCondition, Hardforks};
 use reth_ethereum_primitives::TransactionSigned as EthTxSigned;
 use reth_evm::ConfigureEvm;
 use reth_payload_primitives::PayloadTypes;
-use reth_primitives_traits::SignedTransaction;
-use reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA;
+use reth_primitives_traits::{constants::MAX_TX_GAS_LIMIT_OSAKA, SignedTransaction};
 use reth_transaction_pool::{
-    blobstore::DiskFileBlobStore, error::InvalidPoolTransactionError, PoolTransaction,
-    TransactionOrigin, TransactionValidationOutcome, TransactionValidationTaskExecutor,
-    TransactionValidator,
-};
-use reth_transaction_pool::{
-    CoinbaseTipOrdering, EthPooledTransaction, EthTransactionValidator, Pool,
+    blobstore::DiskFileBlobStore, error::InvalidPoolTransactionError, CoinbaseTipOrdering,
+    EthPooledTransaction, EthTransactionValidator, Pool, PoolTransaction, TransactionOrigin,
+    TransactionValidationOutcome, TransactionValidationTaskExecutor, TransactionValidator,
 };
 
-use crate::evm::blacklist;
-use crate::hardforks::bsc::BscHardfork;
+use crate::{
+    evm::blacklist::{self, BlacklistedAddressError},
+    hardforks::bsc::BscHardfork,
+};
 
-/// Transaction pool blacklist error type: marked as "bad transaction" to punish source node
-#[derive(thiserror::Error, Debug)]
-#[error("sender or recipient is blacklisted")]
-pub struct BlacklistedAddressError();
+pub(crate) mod tip;
+use crate::node::evm::config::EIP1559_INITIAL_BASE_FEE;
+use tip::{current_tip_floor, meets_tip_floor};
 
+/// A blacklisted transaction is a bad transaction, so the peer that sent it is penalized.
 impl reth_transaction_pool::error::PoolTransactionError for BlacklistedAddressError {
     fn is_bad_transaction(&self) -> bool {
         true
@@ -43,7 +42,7 @@ impl reth_transaction_pool::error::PoolTransactionError for BlacklistedAddressEr
     }
 }
 
-/// BSC transaction validator: adds blacklist validation and Osaka gas limit check
+/// BSC transaction validator: adds blacklist, minimum blob fee cap, and Osaka gas limit checks
 /// to the default Ethereum transaction validator.
 ///
 /// EthereumHardfork::Osaka is blocked in BscChainSpec to prevent EIP-7594 sidecar conversion,
@@ -86,8 +85,8 @@ where
             );
         }
 
-        if self.osaka_activated.load(Ordering::Relaxed)
-            && transaction.gas_limit() > MAX_TX_GAS_LIMIT_OSAKA
+        if self.osaka_activated.load(Ordering::Relaxed) &&
+            transaction.gas_limit() > MAX_TX_GAS_LIMIT_OSAKA
         {
             return TransactionValidationOutcome::Invalid(
                 transaction,
@@ -97,14 +96,25 @@ where
         }
 
         // Check miner gas price floor (set by miner_setGasPrice RPC).
-        // Reject transactions whose max_fee_per_gas is below the miner's configured minimum.
-        if let Some(min_gas_price) = crate::shared::get_miner_gas_tip() {
-            if transaction.max_fee_per_gas() < min_gas_price as u128 {
-                return TransactionValidationOutcome::Invalid(
-                    transaction,
-                    InvalidPoolTransactionError::Underpriced,
-                );
-            }
+        // Reject transactions whose effective tip is below the miner's configured minimum.
+        if !meets_tip_floor(
+            transaction.effective_tip_per_gas(EIP1559_INITIAL_BASE_FEE),
+            current_tip_floor(),
+        ) {
+            return TransactionValidationOutcome::Invalid(
+                transaction,
+                InvalidPoolTransactionError::Underpriced,
+            );
+        }
+
+        if let Some(fee_cap) = transaction
+            .max_fee_per_blob_gas()
+            .filter(|fee_cap| *fee_cap < BLOB_TX_MIN_BLOB_GASPRICE)
+        {
+            return TransactionValidationOutcome::Invalid(
+                transaction,
+                InvalidPoolTransactionError::other(BlobFeeCapBelowMinimum { fee_cap }),
+            );
         }
 
         // Delegate to internal validator
@@ -113,16 +123,33 @@ where
 
     fn on_new_head_block(&self, new_tip_block: &reth_primitives_traits::SealedBlock<Self::Block>) {
         if let Some(osaka_ts) = self.osaka_timestamp {
-            self.osaka_activated.store(
-                new_tip_block.header().timestamp() >= osaka_ts,
-                Ordering::Relaxed,
-            );
+            self.osaka_activated
+                .store(new_tip_block.header().timestamp() >= osaka_ts, Ordering::Relaxed);
         }
         self.inner.on_new_head_block(new_tip_block)
     }
 }
 
-/// BSC custom transaction pool builder: add blacklist validation to the default Ethereum pool builder.
+/// A blob fee cap below the protocol minimum can never cover the blob gas price.
+#[derive(Debug, thiserror::Error)]
+#[error("blob fee cap {fee_cap} below minimum blob gas price {BLOB_TX_MIN_BLOB_GASPRICE}")]
+struct BlobFeeCapBelowMinimum {
+    fee_cap: u128,
+}
+
+impl reth_transaction_pool::error::PoolTransactionError for BlobFeeCapBelowMinimum {
+    fn is_bad_transaction(&self) -> bool {
+        // Match the pool's protocol fee floor policy without penalizing peers.
+        false
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// BSC custom transaction pool builder: add BSC validation to the default Ethereum pool
+/// builder.
 #[derive(Debug, Default, Clone, Copy)]
 #[non_exhaustive]
 pub struct BscPoolBuilder;
@@ -143,7 +170,10 @@ where
                 BlockHeader = <<Types as NodeTypes>::Primitives as NodePrimitives>::BlockHeader,
                 Block = <<Types as NodeTypes>::Primitives as NodePrimitives>::Block,
             >,
-        > + Clone + Send + Sync + 'static,
+        > + Clone
+        + Send
+        + Sync
+        + 'static,
 {
     type Pool = Pool<
         TransactionValidationTaskExecutor<
@@ -153,11 +183,17 @@ where
         DiskFileBlobStore,
     >;
 
-    async fn build_pool(self, ctx: &BuilderContext<Node>, evm_config: Evm) -> eyre::Result<Self::Pool> {
+    async fn build_pool(
+        self,
+        ctx: &BuilderContext<Node>,
+        evm_config: Evm,
+    ) -> eyre::Result<Self::Pool> {
         // Disable the upstream protocol base fee check (MIN_PROTOCOL_BASE_FEE = 7 wei)
         // because BSC handles min gas price dynamically via miner_setGasPrice RPC
         // and enforces it in BscTxValidator instead.
-        let pool_config = ctx.pool_config().with_disabled_protocol_base_fee();
+        let mut pool_config = ctx.pool_config().with_disabled_protocol_base_fee();
+        // Block bodies share this store; leaving the pool does not make a blob disposable.
+        pool_config.retain_blobs_on_discard = true;
 
         // Same as upstream: derive blob cache size based on time
         let blob_cache_size = if let Some(blob_cache_size) = pool_config.blob_cache_size {
@@ -184,16 +220,17 @@ where
         // Build default Ethereum validator executor
         // BSC rejected EIP-7594 (PeerDAS), so we disable EIP-7594 sidecar support to always
         // use v0 (legacy) blob sidecars and reject v1 (EIP-7594) sidecars.
-        let validator = TransactionValidationTaskExecutor::eth_builder(ctx.provider().clone(), evm_config)
-            .with_max_tx_input_bytes(ctx.config().txpool.max_tx_input_bytes)
-            .kzg_settings(ctx.kzg_settings()?)
-            .with_local_transactions_config(pool_config.local_transactions_config.clone())
-            .set_tx_fee_cap(ctx.config().rpc.rpc_tx_fee_cap)
-            .with_max_tx_gas_limit(ctx.config().txpool.max_tx_gas_limit)
-            .with_minimum_priority_fee(ctx.config().txpool.minimum_priority_fee)
-            .with_additional_tasks(ctx.config().txpool.additional_validation_tasks)
-            .no_eip7594()
-            .build_with_tasks(ctx.task_executor().clone(), blob_store.clone());
+        let validator =
+            TransactionValidationTaskExecutor::eth_builder(ctx.provider().clone(), evm_config)
+                .with_max_tx_input_bytes(ctx.config().txpool.max_tx_input_bytes)
+                .kzg_settings(ctx.kzg_settings()?)
+                .with_local_transactions_config(pool_config.local_transactions_config.clone())
+                .set_tx_fee_cap(ctx.config().rpc.rpc_tx_fee_cap)
+                .with_max_tx_gas_limit(ctx.config().txpool.max_tx_gas_limit)
+                .with_minimum_priority_fee(ctx.config().txpool.minimum_priority_fee)
+                .with_additional_tasks(ctx.config().txpool.additional_validation_tasks)
+                .no_eip7594()
+                .build_with_tasks(ctx.task_executor().clone(), blob_store.clone());
 
         // Determine BscHardfork::Osaka activation for pool-level gas limit check.
         // EthereumHardfork::Osaka is blocked in BscChainSpec to prevent EIP-7594
@@ -202,8 +239,7 @@ where
             ForkCondition::Timestamp(ts) => Some(ts),
             _ => None,
         };
-        let osaka_activated = osaka_timestamp
-            .is_some_and(|ts| ctx.head().timestamp >= ts);
+        let osaka_activated = osaka_timestamp.is_some_and(|ts| ctx.head().timestamp >= ts);
 
         let validator = validator.map(|v| BscTxValidator::new(v, osaka_activated, osaka_timestamp));
 
@@ -216,3 +252,6 @@ where
         Ok(transaction_pool)
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

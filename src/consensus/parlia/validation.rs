@@ -1,20 +1,32 @@
-use reth::consensus::{Consensus, ConsensusError, HeaderValidator};
-use reth::primitives::SealedHeader;
-use reth_chainspec::{EthChainSpec, EthereumHardforks, EthereumHardfork};
-use crate::consensus::parlia::util::calculate_millisecond_timestamp;
-use crate::hardforks::BscHardforks;
-use crate::consensus::eip4844::is_blob_eligible_block;
 use super::{Parlia, EMPTY_WITHDRAWALS_HASH};
+use crate::{
+    consensus::{eip4844::is_blob_eligible_block, parlia::util::calculate_millisecond_timestamp},
+    hardforks::BscHardforks,
+    BscBlock, BscBlockBody,
+};
 use alloy_consensus::{Header, Transaction, EMPTY_OMMER_ROOT_HASH};
-use alloy_primitives::B256;
-use reth_primitives_traits::GotExpected;
 use alloy_eips::eip4844::{DATA_GAS_PER_BLOB, MAX_DATA_GAS_PER_BLOCK_DENCUN};
-use crate::BscBlock;
-use reth_primitives_traits::Block;
+use alloy_primitives::B256;
+use reth::{
+    consensus::{Consensus, ConsensusError, HeaderValidator},
+    primitives::SealedHeader,
+};
+use reth_chainspec::{EthChainSpec, EthereumHardfork, EthereumHardforks};
+use reth_primitives_traits::{Block, GotExpected};
 use std::{sync::Arc, time::SystemTime};
 
 const MAX_RLP_BLOCK_SIZE_OSAKA: usize = 8 * 1024 * 1024;
 
+#[inline]
+fn validate_osaka_block_size(rlp_length: usize) -> Result<(), ConsensusError> {
+    if rlp_length > MAX_RLP_BLOCK_SIZE_OSAKA {
+        return Err(ConsensusError::BlockTooLarge {
+            rlp_length,
+            max_rlp_length: MAX_RLP_BLOCK_SIZE_OSAKA,
+        });
+    }
+    Ok(())
+}
 
 pub const fn validate_header_gas(header: &Header) -> Result<(), ConsensusError> {
     if header.gas_used > header.gas_limit {
@@ -26,18 +38,22 @@ pub const fn validate_header_gas(header: &Header) -> Result<(), ConsensusError> 
     Ok(())
 }
 
-/// Ensure the EIP-1559 base fee is set if the London hardfork is active.
+/// Ensure the base fee is absent before London and zero from London on.
 #[inline]
 pub fn validate_header_base_fee<ChainSpec: EthereumHardforks>(
     header: &Header,
     chain_spec: &ChainSpec,
 ) -> Result<(), ConsensusError> {
-    if chain_spec.is_ethereum_fork_active_at_block(EthereumHardfork::London, header.number) &&
-        header.base_fee_per_gas.is_none()
-    {
-        return Err(ConsensusError::BaseFeeMissing)
+    let london =
+        chain_spec.is_ethereum_fork_active_at_block(EthereumHardfork::London, header.number);
+    match (london, header.base_fee_per_gas) {
+        (false, None) | (true, Some(0)) => Ok(()),
+        (false, Some(got)) => Err(ConsensusError::msg(format!(
+            "invalid baseFee before fork: have {got}, expected 'nil'"
+        ))),
+        (true, None) => Err(ConsensusError::BaseFeeMissing),
+        (true, Some(got)) => Err(ConsensusError::BaseFeeDiff(GotExpected { got, expected: 0 })),
     }
-    Ok(())
 }
 
 /// Validate the 4844 header of BSC block.
@@ -114,7 +130,9 @@ fn validate_mix_digest_for_parlia(
 ) -> Result<(), ConsensusError> {
     if !lorentz_active {
         if header.mix_hash != B256::ZERO {
-            return Err(ConsensusError::Other(Arc::new(std::io::Error::other("non-zero mix digest"))));
+            return Err(ConsensusError::Other(Arc::new(std::io::Error::other(
+                "non-zero mix digest",
+            ))));
         }
         return Ok(());
     }
@@ -140,9 +158,7 @@ fn validate_withdrawals_root_for_bsc(
         return Ok(());
     }
 
-    let got = header
-        .withdrawals_root
-        .ok_or(ConsensusError::WithdrawalsRootMissing)?;
+    let got = header.withdrawals_root.ok_or(ConsensusError::WithdrawalsRootMissing)?;
     if got != EMPTY_WITHDRAWALS_HASH {
         return Err(ConsensusError::BodyWithdrawalsRootDiff(
             GotExpected { got, expected: EMPTY_WITHDRAWALS_HASH }.into(),
@@ -166,70 +182,101 @@ fn validate_requests_hash_for_bsc(
     Ok(())
 }
 
-impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 'static> Parlia<ChainSpec> {
-    /// The standalone header-field checks shared by the sync path and the BidBlock path —
-    /// go-bsc's `VerifyUnsealedHeader` scope. Deliberately EXCLUDES the wall-clock future
-    /// bound: go-bsc applies that only in `verifyHeader` (the sync path), never to
-    /// builder-submitted BidBlock headers, whose next-slot timestamp is legitimately a few
-    /// hundred milliseconds ahead of the validator's clock at admission time.
+/// go-bsc `parlia.VerifyUnsealedHeader`: reject the two trailing `rlp:"optional"` header fields
+/// `BlockAccessListHash` (EIP-7928) and `SlotNumber` (EIP-7843).
+///
+/// Both are covered by the block hash but NOT by the Parlia seal preimage —
+/// [`super::util::encode_header_with_chain_id`] stops after `requests_hash`, mirroring go-bsc's
+/// `EncodeSigHeader`. Honest blocks never set them, so without this check an unprivileged peer
+/// could append a crafted value to a validator-signed header, changing its block hash while
+/// leaving the seal (and therefore the recovered signer) valid.
+///
+/// go-bsc gates the rule on Amsterdam — absent before, required from — but BSC has not
+/// scheduled Amsterdam and reth-bsc has no such fork, so only the "must be absent" half is
+/// expressible here. The presence half lands with Amsterdam itself, at which point the fields'
+/// *content* is bound by state validation (`BlockAccessListHash` is recomputed from execution)
+/// and the slot rules rather than by the seal.
+#[inline]
+fn validate_optional_trailing_fields_for_bsc(header: &SealedHeader) -> Result<(), ConsensusError> {
+    if let Some(block_access_list_hash) = header.block_access_list_hash {
+        return Err(ConsensusError::msg(format!(
+            "invalid BlockAccessListHash, have {block_access_list_hash:#x}, expected nil"
+        )));
+    }
+    if let Some(slot_number) = header.slot_number {
+        return Err(ConsensusError::msg(format!(
+            "invalid SlotNumber, have {slot_number}, expected nil"
+        )));
+    }
+    Ok(())
+}
+
+impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 'static>
+    Parlia<ChainSpec>
+{
+    /// The standalone checks of go-bsc `VerifyUnsealedHeader`, in its order. Extra data is not
+    /// checked (a BidBlock's is replaced by the validator's), nor is the future-timestamp bound
+    /// (a bid targets the next slot).
     pub fn validate_unsealed_header_fields(
         &self,
         header: &SealedHeader,
     ) -> Result<(), ConsensusError> {
-        // Check extra data
-        self.check_header_extra(header).map_err(|e| ConsensusError::Other(Arc::new(std::io::Error::other(format!("Invalid header extra: {e}")))))?;
-
-        // Ensure that the block with no uncles
-        if header.ommers_hash != EMPTY_OMMER_ROOT_HASH {
-            return Err(ConsensusError::BodyOmmersHashDiff(
-                GotExpected { got: header.ommers_hash, expected: EMPTY_OMMER_ROOT_HASH }.into(),
-            ));
-        }
-
-        validate_header_gas(header)?;
-        validate_header_base_fee(header, &self.spec)?;
-
-        let cancun_active =
-            BscHardforks::is_cancun_active_at_timestamp(&*self.spec, header.number, header.timestamp);
-        validate_withdrawals_root_for_bsc(header, cancun_active)?;
-
-        // Ensures that EIP-4844 fields are valid once cancun is active.
-        if cancun_active {
-            validate_4844_header_of_bsc(header, &*self.spec)?;
-        } else if header.blob_gas_used.is_some() {
-            return Err(ConsensusError::BlobGasUsedUnexpected)
-        } else if header.excess_blob_gas.is_some() {
-            return Err(ConsensusError::ExcessBlobGasUnexpected)
-        }
-
         let lorentz_active =
             self.spec.is_lorentz_active_at_timestamp(header.number, header.timestamp);
         validate_mix_digest_for_parlia(header, lorentz_active)?;
 
+        if header.ommers_hash != EMPTY_OMMER_ROOT_HASH {
+            return Err(ConsensusError::msg("non empty uncle hash"));
+        }
+
         if self.spec.is_bohr_active_at_timestamp(header.number, header.timestamp) {
             if header.parent_beacon_block_root.is_none() ||
-               header.parent_beacon_block_root.unwrap() != B256::default()
+                header.parent_beacon_block_root.unwrap() != B256::default()
             {
                 return Err(ConsensusError::ParentBeaconBlockRootUnexpected)
             }
         } else if header.parent_beacon_block_root.is_some() {
-           return Err(ConsensusError::ParentBeaconBlockRootUnexpected)
+            return Err(ConsensusError::ParentBeaconBlockRootUnexpected)
         }
 
         let prague_active =
             self.spec.is_prague_active_at_block_and_timestamp(header.number, header.timestamp);
         validate_requests_hash_for_bsc(header, prague_active)?;
 
-       Ok(())
+        validate_optional_trailing_fields_for_bsc(header)?;
+
+        validate_header_base_fee(header, &self.spec)?;
+
+        let cancun_active = BscHardforks::is_cancun_active_at_timestamp(
+            &*self.spec,
+            header.number,
+            header.timestamp,
+        );
+        if !cancun_active {
+            if header.excess_blob_gas.is_some() {
+                return Err(ConsensusError::ExcessBlobGasUnexpected)
+            }
+            if header.blob_gas_used.is_some() {
+                return Err(ConsensusError::BlobGasUsedUnexpected)
+            }
+        }
+        validate_withdrawals_root_for_bsc(header, cancun_active)?;
+        if cancun_active {
+            validate_4844_header_of_bsc(header, &*self.spec)?;
+        }
+
+        validate_header_gas(header)
     }
 }
 
-impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 'static> HeaderValidator for Parlia<ChainSpec> {
+impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 'static>
+    HeaderValidator for Parlia<ChainSpec>
+{
     fn validate_header(&self, header: &SealedHeader) -> Result<(), ConsensusError> {
-        // Don't waste time checking blocks from the future (sync path only — go-bsc's
-        // `verifyHeader`; the BidBlock path uses `validate_unsealed_header_fields` directly).
         validate_header_not_from_future(header, present_unix_seconds())?;
 
+        self.check_header_extra(header)
+            .map_err(|e| ConsensusError::msg(format!("Invalid header extra: {e}")))?;
         self.validate_unsealed_header_fields(header)
     }
 
@@ -243,34 +290,77 @@ impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 's
     }
 }
 
+/// Validate transaction, ommer, and withdrawal commitments independently of fork activation.
+/// Header validation separately enforces BSC's fork-specific field requirements.
+/// A supplied transaction root must be computed from this body by the caller.
+fn validate_body_commitments(
+    body: &BscBlockBody,
+    header: &Header,
+    transaction_root: Option<B256>,
+) -> Result<(), ConsensusError> {
+    use reth_primitives_traits::BlockBody;
 
-impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 'static> Consensus<BscBlock> for Parlia<ChainSpec> {
+    let ommers_hash = body.calculate_ommers_root();
+    if ommers_hash != Some(header.ommers_hash) {
+        return Err(ConsensusError::BodyOmmersHashDiff(
+            GotExpected {
+                got: ommers_hash.unwrap_or(EMPTY_OMMER_ROOT_HASH),
+                expected: header.ommers_hash,
+            }
+            .into(),
+        ));
+    }
+
+    let transaction_root = transaction_root.unwrap_or_else(|| body.calculate_tx_root());
+    if transaction_root != header.transactions_root {
+        return Err(ConsensusError::BodyTransactionRootDiff(
+            GotExpected { got: transaction_root, expected: header.transactions_root }.into(),
+        ));
+    }
+
+    match (header.withdrawals_root, body.calculate_withdrawals_root()) {
+        (Some(expected), Some(got)) if got != expected => {
+            return Err(ConsensusError::BodyWithdrawalsRootDiff(
+                GotExpected { got, expected }.into(),
+            ));
+        }
+        (Some(_), Some(_)) | (None, None) => {}
+        _ => return Err(ConsensusError::WithdrawalsRootUnexpected),
+    }
+
+    Ok(())
+}
+
+impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 'static>
+    Consensus<BscBlock> for Parlia<ChainSpec>
+{
     fn validate_body_against_header(
         &self,
-        _body: &<BscBlock as Block>::Body,
-        _header: &SealedHeader,
+        body: &<BscBlock as Block>::Body,
+        header: &SealedHeader,
     ) -> Result<(), ConsensusError> {
-        // is unused.
-        unimplemented!()
+        validate_body_commitments(body, header, None)
     }
 
     fn validate_block_pre_execution(
         &self,
         block: &reth_primitives_traits::SealedBlock<BscBlock>,
     ) -> Result<(), ConsensusError> {
-        // Check transaction root
-        if let Err(error) = block.ensure_transaction_root_valid() {
-            return Err(ConsensusError::BodyTransactionRootDiff(error.into()));
-        }
+        self.validate_block_pre_execution_with_tx_root(block, None)
+    }
+
+    fn validate_block_pre_execution_with_tx_root(
+        &self,
+        block: &reth_primitives_traits::SealedBlock<BscBlock>,
+        transaction_root: Option<B256>,
+    ) -> Result<(), ConsensusError> {
+        validate_body_commitments(block.body(), block.header(), transaction_root)?;
 
         if BscHardforks::is_osaka_active_at_timestamp(&*self.spec, block.number, block.timestamp) {
-            let rlp_length = BscBlock::rlp_length(block.header(), block.body());
-            if rlp_length > MAX_RLP_BLOCK_SIZE_OSAKA {
-                return Err(ConsensusError::BlockTooLarge {
-                    rlp_length,
-                    max_rlp_length: MAX_RLP_BLOCK_SIZE_OSAKA,
-                });
-            }
+            validate_osaka_block_size(BscBlock::canonical_rlp_length(
+                block.header(),
+                block.body(),
+            ))?;
             // Note: Individual transaction gas limit validation (EIP-7825) is intentionally
             // NOT performed here because system transactions use i64::MAX gas limit.
             // The validation happens during EVM execution via cfg_env.tx_gas_limit_cap,
@@ -280,8 +370,8 @@ impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 's
 
         // EIP-4844: Shard Blob Transactions
         if BscHardforks::is_cancun_active_at_timestamp(&*self.spec, block.number, block.timestamp) {
-            if !is_blob_eligible_block(&*self.spec, block.number, block.timestamp)
-                && block.body().transactions().any(|tx| tx.is_eip4844())
+            if !is_blob_eligible_block(&*self.spec, block.number, block.timestamp) &&
+                block.body().transactions().any(|tx| tx.is_eip4844())
             {
                 return Err(ConsensusError::Other(Arc::new(std::io::Error::other(
                     "blob transactions not allowed in this block",
@@ -291,11 +381,8 @@ impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 's
             // each blob tx
             let header_blob_gas_used =
                 block.blob_gas_used.ok_or(ConsensusError::BlobGasUsedMissing)?;
-            let total_blob_gas: u64 = block
-                .body()
-                .transactions()
-                .map(|tx| tx.blob_gas_used().unwrap_or(0))
-                .sum();
+            let total_blob_gas: u64 =
+                block.body().transactions().map(|tx| tx.blob_gas_used().unwrap_or(0)).sum();
             if total_blob_gas != header_blob_gas_used {
                 return Err(ConsensusError::BlobGasUsedDiff(GotExpected {
                     got: header_blob_gas_used,
@@ -316,6 +403,64 @@ mod tests {
 
     fn sealed(header: Header) -> SealedHeader {
         RethSealedHeader::new(header, B256::ZERO)
+    }
+
+    #[test]
+    fn osaka_block_size_limit_boundary() {
+        // Check the boundary numerically without constructing oversized block payloads.
+        assert!(validate_osaka_block_size(MAX_RLP_BLOCK_SIZE_OSAKA - 1).is_ok());
+        assert!(validate_osaka_block_size(MAX_RLP_BLOCK_SIZE_OSAKA).is_ok());
+        let oversized = MAX_RLP_BLOCK_SIZE_OSAKA + 1;
+        assert!(matches!(
+            validate_osaka_block_size(oversized),
+            Err(ConsensusError::BlockTooLarge { rlp_length, max_rlp_length })
+                if rlp_length == oversized && max_rlp_length == MAX_RLP_BLOCK_SIZE_OSAKA
+        ));
+    }
+
+    /// The Osaka limit applies to go-bsc's `Block.Size()`, which excludes blob sidecars. A
+    /// block whose sidecars alone push its network encoding past 8 MiB must not be rejected as
+    /// too large by `validate_block_pre_execution`.
+    #[test]
+    fn osaka_block_size_check_ignores_sidecars() {
+        use crate::{
+            chainspec::BscChainSpec,
+            node::primitives::{BscBlobTransactionSidecar, BscBlockBody},
+        };
+        use alloy_eips::eip4844::{Blob, BlobTransactionSidecar, Bytes48};
+        use reth_primitives_traits::SealedBlock;
+
+        let blobs = 65;
+        let sidecar = BscBlobTransactionSidecar {
+            inner: BlobTransactionSidecar {
+                blobs: vec![Blob::default(); blobs],
+                commitments: vec![Bytes48::default(); blobs],
+                proofs: vec![Bytes48::default(); blobs],
+            },
+            block_number: 0,
+            block_hash: B256::ZERO,
+            tx_index: 0,
+            tx_hash: B256::ZERO,
+            version: 0,
+        };
+        // Mainnet activates Osaka at timestamp 1777343400.
+        let header = Header { number: 50_000_000, timestamp: 1_777_343_401, ..Default::default() };
+        let body = BscBlockBody {
+            inner: alloy_consensus::BlockBody {
+                transactions: Vec::new(),
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+            sidecars: Some(vec![sidecar]),
+        };
+        assert!(BscBlock::rlp_length(&header, &body) > MAX_RLP_BLOCK_SIZE_OSAKA);
+        assert!(BscBlock::canonical_rlp_length(&header, &body) <= MAX_RLP_BLOCK_SIZE_OSAKA);
+
+        let parlia =
+            Parlia::new(Arc::new(BscChainSpec::from(crate::chainspec::bsc::bsc_mainnet())), 200);
+        let block = SealedBlock::seal_slow(BscBlock { header, body });
+        let result = parlia.validate_block_pre_execution(&block);
+        assert!(!matches!(result, Err(ConsensusError::BlockTooLarge { .. })), "{result:?}");
     }
 
     #[test]
@@ -341,11 +486,8 @@ mod tests {
         // 999ms remainder => valid
         let mut valid_mix = [0u8; 32];
         valid_mix[24..].copy_from_slice(&999u64.to_be_bytes());
-        let header = sealed(Header {
-            timestamp: 10,
-            mix_hash: B256::from(valid_mix),
-            ..Default::default()
-        });
+        let header =
+            sealed(Header { timestamp: 10, mix_hash: B256::from(valid_mix), ..Default::default() });
         assert!(validate_mix_digest_for_parlia(&header, true).is_ok());
 
         // 1000ms remainder => invalid (would spill into next second)
@@ -360,6 +502,43 @@ mod tests {
     }
 
     #[test]
+    fn base_fee_is_nil_before_london_and_zero_after() {
+        let spec = crate::chainspec::bsc::bsc_mainnet();
+        let check = |number, base_fee_per_gas| {
+            validate_header_base_fee(
+                &Header { number, base_fee_per_gas, ..Default::default() },
+                &spec,
+            )
+        };
+        let london = 31_302_048;
+
+        assert!(check(london - 1, None).is_ok());
+        assert!(check(london - 1, Some(0)).is_err());
+        assert!(check(london, Some(0)).is_ok());
+        assert!(matches!(check(london, None), Err(ConsensusError::BaseFeeMissing)));
+        assert!(matches!(check(london, Some(1)), Err(ConsensusError::BaseFeeDiff(_))));
+    }
+
+    #[test]
+    fn unsealed_header_fields_follow_go_bsc_order() {
+        use crate::chainspec::BscChainSpec;
+        use reth_chainspec::ChainSpecBuilder;
+        let parlia =
+            Parlia::new(Arc::new(BscChainSpec::from(ChainSpecBuilder::mainnet().build())), 200);
+        let first_error = |header| {
+            parlia.validate_unsealed_header_fields(&sealed(header)).unwrap_err().to_string()
+        };
+        let bad_uncle_and_gas =
+            Header { number: 1, ommers_hash: B256::ZERO, gas_used: 1, ..Default::default() };
+
+        assert_eq!(first_error(bad_uncle_and_gas.clone()), "non empty uncle hash");
+        assert_eq!(
+            first_error(Header { mix_hash: B256::from([1u8; 32]), ..bad_uncle_and_gas }),
+            "non-zero mix digest"
+        );
+    }
+
+    #[test]
     fn cancun_requires_empty_withdrawals_root() {
         let header = sealed(Header::default());
         assert!(matches!(
@@ -367,7 +546,8 @@ mod tests {
             Err(ConsensusError::WithdrawalsRootMissing)
         ));
 
-        let header = sealed(Header { withdrawals_root: Some(B256::from([1u8; 32])), ..Default::default() });
+        let header =
+            sealed(Header { withdrawals_root: Some(B256::from([1u8; 32])), ..Default::default() });
         assert!(validate_withdrawals_root_for_bsc(&header, true).is_err());
 
         let header =
@@ -394,12 +574,94 @@ mod tests {
             Err(ConsensusError::RequestsHashMissing)
         ));
 
-        let header = sealed(Header { requests_hash: Some(B256::from([2u8; 32])), ..Default::default() });
+        let header =
+            sealed(Header { requests_hash: Some(B256::from([2u8; 32])), ..Default::default() });
         assert!(validate_requests_hash_for_bsc(&header, true).is_ok());
         assert!(matches!(
             validate_requests_hash_for_bsc(&header, false),
             Err(ConsensusError::RequestsHashUnexpected)
         ));
+    }
+
+    #[test]
+    fn rejects_block_access_list_hash_and_slot_number() {
+        // Both absent: the only shape honest BSC blocks have today.
+        assert!(validate_optional_trailing_fields_for_bsc(&sealed(Header::default())).is_ok());
+
+        let header = sealed(Header {
+            block_access_list_hash: Some(B256::from([3u8; 32])),
+            ..Default::default()
+        });
+        let err = validate_optional_trailing_fields_for_bsc(&header).unwrap_err().to_string();
+        assert!(err.contains("invalid BlockAccessListHash"), "unexpected error: {err}");
+
+        let header = sealed(Header { slot_number: Some(7), ..Default::default() });
+        let err = validate_optional_trailing_fields_for_bsc(&header).unwrap_err().to_string();
+        assert!(err.contains("invalid SlotNumber"), "unexpected error: {err}");
+    }
+
+    /// Why the check has to exist: appending either field leaves the Parlia seal preimage — and
+    /// so the recovered signer — untouched, while changing the block hash. That is exactly the
+    /// malleability go-bsc closes; without the check, a peer can mint a second valid-looking
+    /// hash for a block it did not sign.
+    #[test]
+    fn trailing_fields_change_the_block_hash_but_not_the_seal_hash() {
+        use crate::consensus::parlia::util::hash_with_chain_id;
+
+        let base = Header { number: 1, extra_data: vec![0u8; 97].into(), ..Default::default() };
+
+        let mut malleated = base.clone();
+        malleated.block_access_list_hash = Some(B256::from([9u8; 32]));
+
+        // The seal covers neither field, so the signature over the original header still
+        // verifies against the malleated one.
+        assert_eq!(hash_with_chain_id(&base, 56), hash_with_chain_id(&malleated, 56));
+        // But the block hash — what peers index and fork-choice keys on — differs.
+        assert_ne!(base.hash_slow(), malleated.hash_slow());
+
+        let mut malleated = base.clone();
+        malleated.slot_number = Some(1);
+        assert_eq!(hash_with_chain_id(&base, 56), hash_with_chain_id(&malleated, 56));
+        assert_ne!(base.hash_slow(), malleated.hash_slow());
+    }
+
+    /// The check is reached from `validate_unsealed_header_fields` (go-bsc's
+    /// `VerifyUnsealedHeader` scope), not just callable in isolation: an otherwise-valid
+    /// pre-Cancun header passes, and the same header with a `BlockAccessListHash` does not.
+    #[test]
+    fn unsealed_header_fields_rejects_trailing_optional_fields() {
+        use crate::chainspec::BscChainSpec;
+        use reth_chainspec::ChainSpecBuilder;
+        let parlia =
+            Parlia::new(Arc::new(BscChainSpec::from(ChainSpecBuilder::mainnet().build())), 200);
+
+        // Non-epoch height, vanity+seal extra data, pre-Cancun timestamp: every other optional
+        // field is legitimately absent, so this header's only variable is the one under test.
+        let valid = Header {
+            number: 1,
+            timestamp: 1_600_000_000,
+            extra_data: vec![0u8; 97].into(),
+            ommers_hash: EMPTY_OMMER_ROOT_HASH,
+            ..Default::default()
+        };
+        parlia
+            .validate_unsealed_header_fields(&sealed(valid.clone()))
+            .expect("baseline header must pass");
+
+        let with_bal =
+            Header { block_access_list_hash: Some(B256::from([4u8; 32])), ..valid.clone() };
+        let err = parlia
+            .validate_unsealed_header_fields(&sealed(with_bal))
+            .expect_err("BlockAccessListHash must be rejected")
+            .to_string();
+        assert!(err.contains("invalid BlockAccessListHash"), "unexpected error: {err}");
+
+        let with_slot = Header { slot_number: Some(1), ..valid };
+        let err = parlia
+            .validate_unsealed_header_fields(&sealed(with_slot))
+            .expect_err("SlotNumber must be rejected")
+            .to_string();
+        assert!(err.contains("invalid SlotNumber"), "unexpected error: {err}");
     }
 
     /// Regression guard for the BidBlock future-timestamp fix: the sync path (`validate_header`)
@@ -411,7 +673,8 @@ mod tests {
     fn unsealed_header_fields_skips_wall_clock_future_check() {
         use crate::chainspec::BscChainSpec;
         use reth_chainspec::ChainSpecBuilder;
-        let parlia = Parlia::new(Arc::new(BscChainSpec::from(ChainSpecBuilder::mainnet().build())), 200);
+        let parlia =
+            Parlia::new(Arc::new(BscChainSpec::from(ChainSpecBuilder::mainnet().build())), 200);
 
         // Far-future timestamp AND empty extra (so check_header_extra would also reject). The
         // discriminating signal is *which* error each path returns first.
@@ -419,7 +682,10 @@ mod tests {
 
         // Sync path: the future bound is checked first → TimestampIsInFuture.
         assert!(
-            matches!(parlia.validate_header(&header), Err(ConsensusError::TimestampIsInFuture { .. })),
+            matches!(
+                parlia.validate_header(&header),
+                Err(ConsensusError::TimestampIsInFuture { .. })
+            ),
             "sync validate_header must reject a future timestamp"
         );
 

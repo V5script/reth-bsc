@@ -1,19 +1,17 @@
-use clap::{Args, Parser};
+use clap::{Args, CommandFactory, FromArgMatches};
 use reth::{
     builder::NodeHandle,
     cli::Cli,
     consensus::FullConsensus,
     version::{default_reth_version_metadata, try_init_version_metadata},
 };
-use reth_bsc::consensus::parlia::bls_signer;
-use reth_bsc::node::consensus::BscConsensus;
 use reth_bsc::{
     chainspec::{genesis_override, parser::BscChainSpecParser},
-    node::{evm::config::BscEvmConfig, BscNode},
+    consensus::parlia::bls_signer,
+    node::{consensus::BscConsensus, evm::config::BscEvmConfig, BscNode},
     BscPrimitives,
 };
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{num::NonZeroUsize, path::PathBuf, sync::Arc};
 
 // We use jemalloc for performance reasons
 #[cfg(all(feature = "jemalloc", unix))]
@@ -47,11 +45,61 @@ pub struct BscCliArgs {
     #[arg(long = "mining.use-sparse-trie-state-root")]
     pub mining_use_sparse_trie_state_root: bool,
 
+    /// Let a trusted upstream sentry enforce builder admission. Restrict MEV ingress to it.
+    #[arg(long = "mev.delegate-admission-to-sentry", env = "BSC_MEV_DELEGATE_ADMISSION_TO_SENTRY",
+          action = clap::ArgAction::Set, default_value_t = false, num_args = 0..=1,
+          require_equals = true, default_missing_value = "true")]
+    pub delegate_admission_to_sentry: bool,
+
+    /// Deployed BuilderKeyRegistry proxy address.
+    #[arg(
+        long = "mev.builder-registry.contract-address",
+        env = "BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS"
+    )]
+    pub builder_registry_address: Option<alloy_primitives::Address>,
+
+    /// Interval between successful registry reads (minimum 10s, zero uses the 10m default).
+    #[arg(long = "mev.builder-registry.poll-interval", env = "BSC_BUILDER_REGISTRY_POLL_INTERVAL",
+          default_value = "10m", value_parser = humantime::parse_duration)]
+    pub builder_registry_interval: std::time::Duration,
+
+    /// Optional HTTP(S) endpoint for simulation issue reports.
+    #[arg(long = "mev.sentry-url", env = "BSC_MEV_SENTRY_URL")]
+    pub mev_sentry_url: Option<String>,
+
     /// Accept BEP-675 builder-proposed blocks via `mev_sendBidBlock`.
     ///
     /// Env alternative: `BSC_MINING_BID_BLOCK_ENABLED=true`.
     #[arg(long = "mining.bid-block-enabled")]
     pub mining_bid_block_enabled: bool,
+
+    /// Signature verification workers for the winning BidBlock (default 8).
+    ///
+    /// Env alternative: `BSC_MINING_BID_BLOCK_VERIFY_THREADS`.
+    #[arg(long = "mining.bid-block-verify-threads")]
+    pub mining_bid_block_verify_threads: Option<NonZeroUsize>,
+
+    /// Port for the BEP-675 `BidBlockService` gRPC listener (default 8552; zero uses default).
+    ///
+    /// Env alternative: `BSC_MEV_GRPC_PORT`.
+    #[arg(long = "mining.mev-grpc-port")]
+    pub mining_mev_grpc_port: Option<u16>,
+
+    /// Disable MEV gRPC. Env alternative: `BSC_MEV_GRPC_DISABLED=true`.
+    #[arg(long = "mev.grpc.disable")]
+    pub mev_grpc_disabled: bool,
+
+    /// Maximum process-wide in-flight gRPC `SendBidBlock` requests.
+    ///
+    /// Env alternative: `BSC_MEV_GRPC_CONCURRENCY`.
+    #[arg(long = "mining.mev-grpc-concurrency")]
+    pub mining_mev_grpc_concurrency: Option<u32>,
+
+    /// Total gRPC `SendBidBlock` timeout in milliseconds.
+    ///
+    /// Env alternative: `BSC_MEV_GRPC_REQUEST_TIMEOUT_MS`.
+    #[arg(long = "mining.mev-grpc-request-timeout-ms")]
+    pub mining_mev_grpc_request_timeout_ms: Option<u64>,
 
     /// Private key for mining (hex format, for testing only)
     /// The validator address will be automatically derived from this key
@@ -77,6 +125,11 @@ pub struct BscCliArgs {
     /// Genesis hash override for chain validation
     #[arg(long = "genesis-hash")]
     pub genesis_hash: Option<String>,
+
+    /// Maximum number of entries the live pruner may delete per run, shared by all
+    /// segments. Defaults to the chain spec value (10000 on BSC networks).
+    #[arg(long = "prune.delete-limit", value_parser = clap::value_parser!(u64).range(1..))]
+    pub prune_delete_limit: Option<u64>,
 
     // ---- BLS vote key management ----
     /// Path to a BLS keystore JSON for vote signing (used for voting/attestations)
@@ -124,6 +177,17 @@ pub struct BscCliArgs {
     /// Disable TX broadcast forbidden for EVN peers.
     #[arg(long = "evn.disable-tx-broadcast-forbidden")]
     pub evn_disable_tx_broadcast_forbidden: bool,
+
+    /// Block download, ancestor recovery, and active startup catch-up tuning.
+    #[command(flatten)]
+    pub block_sync: reth_bsc::node::network::block_import::config::BlockSyncArgs,
+
+    /// Disable unsolicited transaction bodies and hash announcements to all peers.
+    /// Receiving transactions, fetching them, and serving explicit requests remain enabled
+    /// under the existing ingress and propagation policies. Intended for validators fed by
+    /// fullnodes in controlled topologies; disabled by default.
+    #[arg(long = "bsc.disable-proactive-tx-broadcast")]
+    pub disable_proactive_tx_broadcast: bool,
 }
 
 /// BSC default for `--gpo.ignoreprice` (wei), matching geth and pre-v2.2 reth-bsc.
@@ -139,7 +203,21 @@ fn user_set_gpo_ignore_price(mut args: impl Iterator<Item = String>) -> bool {
     args.any(|arg| arg == "--gpo.ignoreprice" || arg.starts_with("--gpo.ignoreprice="))
 }
 
+fn bsc_cli_command() -> clap::Command {
+    Cli::<BscChainSpecParser, BscCliArgs>::command().mut_subcommand("node", |node| {
+        node.mut_arg("max_seen_tx_history", |arg| {
+            // Upstream's derived long help hardcodes its own 320-entry default.
+            arg.help("Max number of seen transactions to remember per peer; BSC defaults to Geth's 32768-entry history.")
+                .long_help(None)
+        })
+    })
+}
+
 fn main() -> eyre::Result<()> {
+    reth_bsc::node::network::bsc_network_args()
+        .try_init()
+        .map_err(|_| eyre::eyre!("network defaults initialized before BSC defaults"))?;
+
     // Override reth's global version metadata so startup/P2P logs identify
     // this binary as Reth-BSC with its own version + commit.
     {
@@ -195,10 +273,8 @@ fn main() -> eyre::Result<()> {
         std::env::set_var("RUST_BACKTRACE", "1");
     }
 
-    // Initialize bid package queue at startup
-    reth_bsc::shared::init_bid_package_queue();
-
-    Cli::<BscChainSpecParser, BscCliArgs>::parse().run_with_components::<BscNode>(
+    let matches = bsc_cli_command().get_matches();
+    Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches)?.run_with_components::<BscNode>(
         |spec| {
             (
                 BscEvmConfig::new(spec.clone()),
@@ -207,13 +283,22 @@ fn main() -> eyre::Result<()> {
             )
         },
         async move |mut builder, args| {
+            let block_sync = args.block_sync.into_config()?;
             // Set genesis hash override if provided
             if let Err(e) = genesis_override::set_genesis_hash_override(args.genesis_hash) {
                 tracing::error!("Failed to set genesis hash override: {}", e);
                 return Err(e);
             }
 
-            if builder.config().rpc.ipcdisable {    
+            // The pruner reads this from the node config's chain spec at launch.
+            if let Some(limit) = args.prune_delete_limit {
+                let mut chain = (*builder.config().chain).clone();
+                chain.inner.prune_delete_limit = limit as usize;
+                builder.config_mut().chain = Arc::new(chain);
+                tracing::info!(limit, "Prune delete limit override set");
+            }
+
+            if builder.config().rpc.ipcdisable {
                 panic!("IPC is disabled, please enable it by setting --ipc.enable to true");
             }
             let ipc_path = builder.config().rpc.ipcpath.clone();
@@ -223,6 +308,31 @@ fn main() -> eyre::Result<()> {
                 builder.config_mut().rpc.gas_price_oracle.ignore_price =
                     BSC_DEFAULT_GPO_IGNORE_PRICE;
             }
+
+            // v2.5 VALIDATION: parallel import sparse-trie state-root re-enabled.
+            //
+            // On reth v2.4.1 this was forced to `true` (serial import) because the sparse-trie
+            // task corrupted shared state on a *reorg* block whose parent is a historical
+            // (below-tip) in-memory block: `PreservedSparseTrie` reuse on an anchor mismatch
+            // produced a wrong reconstructed parent state root, the block's computed root
+            // mismatched its header, and the valid block was rejected — permanently stalling sync.
+            // BSC parlia hits that reorg path constantly via out-of-turn "slash" blocks.
+            //
+            // reth v2.5 reworked that subsystem (overlay-manager anchoring, `anchor_hash`,
+            // `into_trie_for -> Result<Option<..>>`). We set `false` here to exercise the parallel
+            // import path and confirm on the devnet that v2.5 no longer diverges on the reorg path.
+            // If a validator stalls with `mismatched block state root`, flip back to `true`.
+            // 2026-08-20: fallback=false wedges PRODUCING validators — reth mis-roots an incoming
+            // fork block during reorg (anchored to wrong parent state). Testing fallback=true.
+            // TEST-ONLY (uncommitted): allow overriding via env so one binary can exercise both
+            // the parallel sparse path (default false) and the serial path (true) — the latter is
+            // needed to test the v2.5.1 storage-wipe batched-persistence fix (#26750).
+            let state_root_fallback = std::env::var("STATE_ROOT_FALLBACK")
+                .ok()
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            builder.config_mut().engine.state_root_fallback = state_root_fallback;
+            tracing::info!(target: "reth_bsc", state_root_fallback, "engine.state_root_fallback");
 
             // Map CLI args into a global MiningConfig override before launching services
             {
@@ -236,8 +346,21 @@ fn main() -> eyre::Result<()> {
                     MiningConfig::from_env()
                 };
 
-                if args.mining_enabled {
-                    mining_config.enabled = true;
+                use reth_bsc::node::miner::builder_registry::{validate_report_url, RegistryConfig};
+                mining_config.enabled |= args.mining_enabled;
+                mining_config.delegate_admission_to_sentry = args.delegate_admission_to_sentry;
+                if mining_config.enabled && !args.delegate_admission_to_sentry {
+                    mining_config.builder_registry = Some(RegistryConfig::new(
+                        args.builder_registry_address.unwrap_or_default(),
+                        args.builder_registry_interval,
+                    )?);
+                }
+                if mining_config.enabled && args.delegate_admission_to_sentry {
+                    tracing::warn!("Builder admission delegated to MEV sentry. Restrict inbound MEV RPC and gRPC to trusted sentries.");
+                }
+                if let Some(url) = args.mev_sentry_url.as_ref().filter(|url| !url.is_empty()) {
+                    validate_report_url(url)?;
+                    mining_config.mev_sentry_url = Some(url.clone());
                 }
 
                 if let Some(ref pk_hex) = args.private_key {
@@ -267,7 +390,7 @@ fn main() -> eyre::Result<()> {
                 } else {
                     None
                 };
-                
+
                 if let Some(gas_limit) = args.mining_gas_limit {
                     mining_config.gas_limit = Some(gas_limit);
                 }
@@ -284,6 +407,22 @@ fn main() -> eyre::Result<()> {
                 // CLI takes precedence over env BSC_MINING_BID_BLOCK_ENABLED.
                 if args.mining_bid_block_enabled {
                     mining_config.bid_block_enabled = true;
+                }
+                if let Some(threads) = args.mining_bid_block_verify_threads {
+                    mining_config.bid_block_verify_threads = threads;
+                }
+
+                if let Some(port) = args.mining_mev_grpc_port {
+                    mining_config.mev_grpc_port = port;
+                }
+                if args.mev_grpc_disabled {
+                    mining_config.mev_grpc_disabled = true;
+                }
+                if let Some(concurrency) = args.mining_mev_grpc_concurrency {
+                    mining_config.mev_grpc_concurrency = concurrency;
+                }
+                if let Some(timeout_ms) = args.mining_mev_grpc_request_timeout_ms {
+                    mining_config.mev_grpc_request_timeout_ms = timeout_ms;
                 }
 
                 // Ensure keys are available if enabled but none provided
@@ -316,6 +455,10 @@ fn main() -> eyre::Result<()> {
             if !bls_signer::is_bls_signer_initialized() {
                 tracing::debug!("BLS signer not initialized via CLI, attempting env vars");
                 bls_signer::init_from_env_if_present();
+            }
+
+            if bls_signer::is_bls_signer_initialized() {
+                reth_bsc::node::vote_journal::initialize()?;
             }
 
             // Initialize EVN configuration (CLI overrides env)
@@ -393,13 +536,13 @@ fn main() -> eyre::Result<()> {
                     .unwrap_or_default();
                 let mut peer_ids_str = peers_from_env;
                 peer_ids_str.extend(args.proxyed_peer_ids.iter().cloned());
-                
+
                 let mut parsed_peer_ids = Vec::new();
                 for peer_id_str in peer_ids_str {
                     // Parse as 64-character hex PeerId (64 bytes total)
                     let peer_id_str = peer_id_str.trim();
                     if peer_id_str.is_empty() { continue; }
-                    
+
                     let hex = peer_id_str.strip_prefix("0x").unwrap_or(peer_id_str);
                     match alloy_primitives::hex::decode(hex) {
                         Ok(bytes) if bytes.len() == 64 => {
@@ -412,7 +555,7 @@ fn main() -> eyre::Result<()> {
                         Err(e) => tracing::warn!("Failed to parse proxyed peer ID '{}': {}", peer_id_str, e),
                     }
                 }
-                
+
                 if !parsed_peer_ids.is_empty() {
                     tracing::info!(target: "bsc::init", "Configured {} proxyed peer(s)", parsed_peer_ids.len());
                 }
@@ -426,16 +569,46 @@ fn main() -> eyre::Result<()> {
                 }
             }
 
+            let mev_grpc_config =
+                reth_bsc::node::miner::config::get_global_mining_config().and_then(|config| {
+                    let port = config.get_mev_grpc_port();
+                    config.is_mev_grpc_enabled().then(|| {
+                        (
+                            port,
+                            reth_bsc::grpc::mev::MevGrpcConfig::new(
+                                config.get_mev_grpc_concurrency(),
+                                std::time::Duration::from_millis(
+                                    config.get_mev_grpc_request_timeout_ms(),
+                                ),
+                            ),
+                        )
+                    })
+                });
+            // Match go-bsc: the gRPC listener uses the configured HTTP bind host and an independent
+            // port. The handle crosses the synchronous RPC-extension hook so it can be shut down
+            // after the node exit future resolves.
+            let mev_grpc_host = builder.config().rpc.http_addr;
+            let mev_grpc_handle = Arc::new(std::sync::Mutex::new(None));
+            let mev_grpc_handle_for_rpc = Arc::clone(&mev_grpc_handle);
+
             let (node, engine_handle_tx) = BscNode::new();
+            let node = node
+                .with_block_sync(block_sync.clone())
+                .with_disable_proactive_tx_broadcast(args.disable_proactive_tx_broadcast);
             let NodeHandle { node, node_exit_future: exit_future } =
                 builder.node(node)
                     .extend_rpc_modules(move |ctx| {
+                        let metrics_enabled = ctx.config().metrics.prometheus.is_some()
+                            || ctx.config().metrics.push_gateway_url.is_some();
+                        if metrics_enabled {
+                            reth_bsc::evm::precompiles::cas20::enable_metrics();
+                        }
                         // Every BSC namespace below is registered with `merge_if_module_configured`
                         // rather than `merge_configured`: the latter merges into every configured
                         // transport regardless of `--http.api`/`--ws.api`, so operator namespace
                         // selection was silently ignored for the BSC-specific APIs. That left
                         // `admin_setBidBlockPermission`, `miner_stop`, `miner_setGasLimit`,
-                        // `miner_setEtherbase` and `mev_addBuilder`/`removeBuilder` callable
+                        // `miner_setEtherbase` and `miner_addBuilder`/`removeBuilder` callable
                         // unauthenticated on any node with HTTP enabled, even when the operator had
                         // excluded those namespaces — geth honours the equivalent `HTTPModules`
                         // setting, so this was also a parity gap.
@@ -443,14 +616,14 @@ fn main() -> eyre::Result<()> {
 
                         tracing::info!("Start to register Parlia RPC API...");
                         use reth_bsc::rpc::parlia::{ParliaApiImpl, ParliaApiServer, DynSnapshotProvider};
-                        
+
                         let snapshot_provider = if let Some(provider) = reth_bsc::shared::get_snapshot_provider() {
                             provider.clone()
                         } else {
                             tracing::error!("Failed to register Parlia RPC due to can not get snapshot provider");
                             return Err(eyre::eyre!("Failed to get snapshot provider"));
                         };
-                        
+
                         let wrapped_provider = Arc::new(DynSnapshotProvider::new(snapshot_provider));
                         let parlia_api = ParliaApiImpl::new(wrapped_provider, ctx.provider().clone());
                         // `parlia` stays unconditional: reth's CLI rejects module names outside its
@@ -477,8 +650,8 @@ fn main() -> eyre::Result<()> {
 
                         // Get chain spec from context
                         let chain_spec = std::sync::Arc::new(ctx.config().chain.clone().as_ref().clone());
-                        let mev_api = MevApiImpl::new(snapshot_provider, chain_spec);
-                        ctx.modules.merge_if_module_configured(RethRpcModule::Mev, mev_api.into_rpc())?;
+                        let mev_api = Arc::new(MevApiImpl::new(snapshot_provider, chain_spec));
+                        ctx.modules.merge_if_module_configured(RethRpcModule::Mev, mev_api.as_ref().clone().into_rpc())?;
                         tracing::info!("Succeed to register MEV RPC API");
 
                         tracing::info!("Start to register Miner RPC API...");
@@ -493,20 +666,59 @@ fn main() -> eyre::Result<()> {
                         ctx.modules.merge_if_module_configured(RethRpcModule::Miner, miner_api.into_rpc())?;
                         tracing::info!("Succeed to register Miner RPC API");
 
-                        tracing::info!("Start to register BSC Eth extension API (eth_coinbase, eth_health)...");
+                        tracing::info!("Start to register BSC Eth extension API (eth_coinbase, eth_health, eth_getCAS20TokenInfo)...");
                         use reth_bsc::rpc::eth_ext::{BscEthExtApiImpl, BscEthExtApiServer};
+                        use reth_rpc_eth_api::helpers::SpawnBlocking;
 
                         // Remove the default unimplemented eth_coinbase before registering our version
                         ctx.modules.remove_method_from_configured("eth_coinbase");
-                        let eth_ext_api = BscEthExtApiImpl::new();
+                        let rpc_health = reth_bsc::rpc::health::RpcHealth::default();
+                        let eth_ext_api = BscEthExtApiImpl::new(
+                            ctx.provider().clone(),
+                            ctx.registry.eth_api().blocking_io_task_guard().clone(),
+                            rpc_health.clone(),
+                        );
                         ctx.modules.merge_if_module_configured(RethRpcModule::Eth, eth_ext_api.into_rpc())?;
                         tracing::info!("Succeed to register BSC Eth extension API");
 
-                        tracing::info!("Start to register BSC Admin RPC API (admin_setBidBlockPermission)...");
+                        use reth_bsc::rpc::header::{BscBlockApiImpl, BscBlockApiServer};
+                        for method in reth_bsc::rpc::header::METHODS {
+                            ctx.modules.remove_method_from_configured(method);
+                        }
+                        let block_api = BscBlockApiImpl(ctx.registry.eth_api().clone());
+                        ctx.modules.merge_if_module_configured(RethRpcModule::Eth, block_api.into_rpc())?;
+                        let auth_block_api = BscBlockApiImpl(ctx.registry.eth_api().clone());
+                        ctx.auth_module.replace_auth_methods(auth_block_api.into_auth_rpc())?;
+
+                        use reth_bsc::rpc::access_list::{BscAccessListApiImpl, BscAccessListApiServer};
+                        ctx.modules.remove_method_from_configured("eth_createAccessList");
+                        let access_list_api = BscAccessListApiImpl(ctx.registry.eth_api().clone());
+                        ctx.modules.merge_if_module_configured(RethRpcModule::Eth, access_list_api.into_rpc())?;
+
+                        use reth_bsc::rpc::code_overrides::{BscCodeOverridesApiImpl, BscCodeOverridesApiServer};
+                        for method in ["eth_call", "eth_estimateGas", "eth_callMany", "eth_simulateV1"] {
+                            ctx.modules.remove_method_from_configured(method);
+                        }
+                        let overrides_api = BscCodeOverridesApiImpl(ctx.registry.eth_api().clone());
+                        ctx.modules.merge_if_module_configured(RethRpcModule::Eth, overrides_api.into_rpc())?;
+
+                        use reth_bsc::rpc::prestate::BscPrestateApiImpl;
+                        for method in reth_bsc::rpc::prestate::METHODS {
+                            ctx.modules.remove_method_from_configured(method);
+                        }
+                        let prestate_api = BscPrestateApiImpl(ctx.registry.debug_api());
+                        ctx.modules.merge_if_module_configured(RethRpcModule::Debug, prestate_api.into_rpc())?;
+
+                        tracing::info!("Start to register BSC Admin RPC API (admin_setBidBlockPermission, admin_nodeInfo)...");
                         use reth_bsc::rpc::admin::{BscAdminApiImpl, BscAdminApiServer};
 
                         let admin_api = BscAdminApiImpl::new();
                         ctx.modules.merge_if_module_configured(RethRpcModule::Admin, admin_api.into_rpc())?;
+
+                        use reth_bsc::rpc::admin::{BscNodeInfoApiImpl, BscNodeInfoApiServer};
+                        ctx.modules.remove_method_from_configured("admin_nodeInfo");
+                        let node_info_api = BscNodeInfoApiImpl(ctx.registry.admin_api());
+                        ctx.modules.merge_if_module_configured(RethRpcModule::Admin, node_info_api.into_rpc())?;
                         tracing::info!("Succeed to register BSC Admin RPC API");
 
                         tracing::info!("Start to register Blob RPC API...");
@@ -516,7 +728,7 @@ fn main() -> eyre::Result<()> {
                         let pool = ctx.pool().clone();
                         let provider = ctx.provider().clone();
 
-                        let blob_api = BlobApiImpl::new(pool, provider);
+                        let blob_api = BlobApiImpl::new(pool, provider, ctx.config().pruning.minimal);
                         ctx.modules.merge_if_module_configured(RethRpcModule::Eth, blob_api.into_rpc())?;
                         tracing::info!("Succeed to register Blob RPC API");
 
@@ -541,9 +753,28 @@ fn main() -> eyre::Result<()> {
                         );
                         ctx.modules.merge_if_module_configured(RethRpcModule::Eth, eth_config.into_rpc())?;
                         tracing::info!("Succeed to register eth_config (EIP-7910) API");
+
+                        rpc_health.instrument(ctx.modules, metrics_enabled)?;
+
+                        // Bind only after all RPC module registration succeeded, so a later merge
+                        // error cannot leave a detached gRPC listener behind during failed startup.
+                        if let Some((port, grpc_config)) = mev_grpc_config {
+                            let listen_addr = std::net::SocketAddr::new(mev_grpc_host, port);
+                            let handle = reth_bsc::grpc::mev::start_mev_grpc_server(
+                                listen_addr,
+                                grpc_config,
+                                mev_api,
+                            )?;
+                            *mev_grpc_handle_for_rpc.lock().unwrap() = Some(handle);
+                        }
                         Ok(())
                     })
-                    .launch().await?;
+                    .launch_with_fn(|builder| {
+                        let launcher = builder.engine_api_launcher().with_backfill(
+                            reth_bsc::node::startup_recovery::BscRecoveryBackfill,
+                        );
+                        builder.launch_with(launcher)
+                    }).await?;
 
             // Send the engine handle to the network
             engine_handle_tx.send(node.beacon_engine_handle.clone()).unwrap();
@@ -557,10 +788,49 @@ fn main() -> eyre::Result<()> {
                 node.provider.canonical_in_memory_state(),
             );
 
-            // Set the IPC client
-            reth_bsc::shared::set_ipc_client(ipc_path).await.unwrap();
+            // Set the IPC client. IPC is required (see the `--ipc.disable` check above), so a
+            // failure here is a startup error rather than something to panic on.
+            reth_bsc::shared::set_ipc_client(ipc_path).await?;
 
-            exit_future.await
+            if let Some(registry) = reth_bsc::node::miner::config::get_global_mining_config()
+                .and_then(|config| config.builder_registry)
+            {
+                let builders = reth_bsc::shared::get_builder_whitelist()
+                    .ok_or_else(|| eyre::eyre!("MEV builder directory not initialized"))?;
+                registry.spawn(
+                    &node.task_executor,
+                    node.provider.clone(),
+                    node.rpc_registry.eth_api().clone(),
+                    builders,
+                );
+            }
+
+            let recovery_provider = node.provider.clone();
+            let recovery_engine = node.beacon_engine_handle.clone();
+            let recovery_network = node.network.clone();
+            let recovery_chain_spec = node.chain_spec();
+            node.task_executor.spawn_critical_task("bsc-startup-recovery", async move {
+                if let Err(error) = reth_bsc::node::startup_recovery::run(
+                    recovery_provider, recovery_engine,
+                ).await {
+                    tracing::error!(target: "bsc::startup_recovery", %error, "Startup finality recovery failed");
+                    panic!("Startup finality recovery failed: {error}");
+                }
+            });
+            let sync_provider = node.provider.clone();
+            let sync_engine = node.beacon_engine_handle.clone();
+            node.task_executor.spawn_critical_task("bsc-startup-sync", async move {
+                reth_bsc::node::startup_sync::run_with_config(
+                    sync_provider, sync_engine, recovery_network, recovery_chain_spec, block_sync,
+                ).await;
+            });
+
+            let grpc_handle = mev_grpc_handle.lock().unwrap().take();
+            let exit_result = exit_future.await;
+            if let Some(handle) = grpc_handle {
+                handle.shutdown().await;
+            }
+            exit_result
         },
     )?;
     Ok(())
@@ -568,7 +838,8 @@ fn main() -> eyre::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::user_set_gpo_ignore_price;
+    use super::*;
+    use clap::Parser;
 
     fn args(v: &[&str]) -> std::vec::IntoIter<String> {
         v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter()
@@ -580,5 +851,99 @@ mod tests {
         assert!(user_set_gpo_ignore_price(args(&["reth-bsc", "node", "--gpo.ignoreprice=7"])));
         assert!(!user_set_gpo_ignore_price(args(&["reth-bsc", "node", "--chain", "bsc"])));
         assert!(!user_set_gpo_ignore_price(args(&["reth-bsc", "node", "--gpo.blocks", "20"])));
+    }
+
+    #[test]
+    fn builder_registry_cli_uses_duration_and_proxy_address() {
+        let address = "0x0000000000000000000000000000000000001234";
+        let cli = Cli::<BscChainSpecParser, BscCliArgs>::try_parse_from([
+            "reth-bsc",
+            "node",
+            "--mev.builder-registry.contract-address",
+            address,
+            "--mev.builder-registry.poll-interval",
+            "500ms",
+        ])
+        .unwrap();
+        let reth::cli::Commands::Node(node) = cli.command else { panic!("node command expected") };
+        assert!(!node.ext.delegate_admission_to_sentry);
+        assert_eq!(node.ext.builder_registry_address, Some(address.parse().unwrap()));
+        assert_eq!(node.ext.builder_registry_interval, std::time::Duration::from_millis(500));
+
+        let cli = Cli::<BscChainSpecParser, BscCliArgs>::try_parse_from([
+            "reth-bsc",
+            "node",
+            "--mev.delegate-admission-to-sentry",
+        ])
+        .unwrap();
+        let reth::cli::Commands::Node(node) = cli.command else { panic!("node command expected") };
+        assert!(node.ext.delegate_admission_to_sentry);
+        assert!(node.ext.builder_registry_address.is_none());
+    }
+
+    #[test]
+    fn real_node_cli_exposes_and_parses_block_sync_tuning() {
+        let help =
+            Cli::<BscChainSpecParser, BscCliArgs>::try_parse_from(["reth-bsc", "node", "--help"])
+                .unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(help.to_string().contains("--bsc.block-sync.quick-timeout"));
+        let cli = Cli::<BscChainSpecParser, BscCliArgs>::try_parse_from([
+            "reth-bsc",
+            "node",
+            "--bsc.block-sync.max-head-fetches",
+            "48",
+            "--bsc.block-sync.quick-timeout",
+            "80ms",
+        ])
+        .unwrap();
+        let reth::cli::Commands::Node(node) = cli.command else { panic!("node command expected") };
+        assert_eq!(node.ext.block_sync.max_head_fetches, 48);
+        assert_eq!(node.ext.block_sync.quick_timeout, std::time::Duration::from_millis(80));
+        node.ext.block_sync.into_config().unwrap();
+    }
+
+    #[test]
+    fn explicit_transaction_history_overrides_network_default() {
+        let matches = bsc_cli_command()
+            .try_get_matches_from(["reth-bsc", "node", "--max-seen-tx-history", "64000"])
+            .unwrap();
+        let cli = Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches).unwrap();
+        let reth::cli::Commands::Node(node) = cli.command else { panic!("node command expected") };
+        assert_eq!(
+            node.network.transactions_manager_config().max_transactions_seen_by_peer_history,
+            64000
+        );
+    }
+
+    #[test]
+    fn transaction_history_help_describes_bsc_default() {
+        let help =
+            bsc_cli_command().try_get_matches_from(["reth-bsc", "node", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = help.to_string();
+        assert!(text.contains("BSC defaults to Geth's 32768-entry history"));
+        assert!(!text.contains("Default is 320 transaction hashes"));
+    }
+
+    #[test]
+    fn proactive_transaction_broadcast_switch_is_opt_in() {
+        for disabled in [false, true] {
+            let mut argv = vec!["reth-bsc", "node"];
+            if disabled {
+                argv.push("--bsc.disable-proactive-tx-broadcast");
+            }
+            let matches = bsc_cli_command().try_get_matches_from(argv).unwrap();
+            let cli = Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches).unwrap();
+            let reth::cli::Commands::Node(node) = cli.command else {
+                panic!("node command expected")
+            };
+            assert_eq!(node.ext.disable_proactive_tx_broadcast, disabled);
+            assert!(!node.network.disable_tx_gossip);
+            assert_eq!(
+                node.network.tx_propagation_policy,
+                reth_network::transactions::config::TransactionPropagationKind::All
+            );
+        }
     }
 }

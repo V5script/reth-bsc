@@ -16,7 +16,7 @@ pub fn bsc_local() -> ChainSpec {
         hardforks: hardforks.clone(),
         deposit_contract: None,
         base_fee_params: BaseFeeParamsKind::Constant(BaseFeeParams::new(1, 1)),
-        prune_delete_limit: 3500,
+        prune_delete_limit: super::BSC_PRUNE_DELETE_LIMIT,
         genesis_header: {
             let header = make_genesis_header(&genesis, &hardforks);
             let hash = header.hash_slow();
@@ -33,9 +33,9 @@ pub fn head() -> Head {
 #[cfg(test)]
 mod tests {
     use super::head;
+    use crate::chainspec::local::bsc_local;
     use alloy_primitives::hex;
     use reth_chainspec::{ForkHash, ForkId};
-    use crate::chainspec::local::bsc_local;
 
     #[test]
     fn can_create_forkid() {

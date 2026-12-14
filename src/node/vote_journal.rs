@@ -1,8 +1,10 @@
-use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
+    path::PathBuf,
+    sync::{LazyLock, Mutex},
+};
 
 // no top-level B256 import; tests import it under cfg(test)
 
@@ -24,7 +26,9 @@ struct VoteDataLru {
 }
 
 impl VoteDataLru {
-    fn new(capacity: usize) -> Self { Self { capacity, order: VecDeque::new(), map: HashMap::new() } }
+    fn new(capacity: usize) -> Self {
+        Self { capacity, order: VecDeque::new(), map: HashMap::new() }
+    }
 
     fn add(&mut self, key: u64, value: VoteData) {
         if !self.map.contains_key(&key) {
@@ -38,9 +42,13 @@ impl VoteDataLru {
         self.map.insert(key, value);
     }
 
-    fn contains(&self, key: u64) -> bool { self.map.contains_key(&key) }
+    fn contains(&self, key: u64) -> bool {
+        self.map.contains_key(&key)
+    }
 
-    fn get(&self, key: u64) -> Option<VoteData> { self.map.get(&key).cloned() }
+    fn get(&self, key: u64) -> Option<VoteData> {
+        self.map.get(&key).cloned()
+    }
 
     // no additional methods
 }
@@ -54,53 +62,56 @@ pub struct VoteJournal {
 impl VoteJournal {
     fn resolve_default_path() -> PathBuf {
         // Priority: BSC_VOTE_JOURNAL_DIR -> RETH_DATADIR -> ./voteJournal
-        if let Ok(dir) = std::env::var("BSC_VOTE_JOURNAL_DIR") { return PathBuf::from(dir).join("votes.jsonl"); }
-        if let Ok(reth_dir) = std::env::var("RETH_DATADIR") { return PathBuf::from(reth_dir).join("voteJournal").join("votes.jsonl"); }
+        if let Ok(dir) = std::env::var("BSC_VOTE_JOURNAL_DIR") {
+            return PathBuf::from(dir).join("votes.jsonl");
+        }
+        if let Ok(reth_dir) = std::env::var("RETH_DATADIR") {
+            return PathBuf::from(reth_dir).join("voteJournal").join("votes.jsonl");
+        }
         PathBuf::from("voteJournal").join("votes.jsonl")
     }
 
-    fn ensure_parent_dir(path: &Path) {
-        if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
-    }
-
-    fn open_file_append(path: &Path) -> std::io::Result<File> {
-        Self::ensure_parent_dir(path);
-        OpenOptions::new().create(true).append(true).open(path)
-    }
-
-    fn open_file_read(path: &Path) -> std::io::Result<File> { OpenOptions::new().read(true).open(path) }
-
-    fn load_from_disk(path: &Path) -> VoteDataLru {
-        let mut lru = VoteDataLru::new(MAX_RECENT_ENTRIES);
-        if let Ok(file) = Self::open_file_read(path) {
-            let reader = BufReader::new(file);
-            // Read all lines and keep the last MAX_RECENT_ENTRIES
-            // Each line is expected to be a JSON-serialized VoteEnvelope
-            let mut buf: Vec<VoteData> = Vec::with_capacity(MAX_RECENT_ENTRIES);
-            for line in reader.lines().map_while(Result::ok) {
-                if line.is_empty() { continue; }
-                if let Ok(env) = serde_json::from_str::<VoteEnvelope>(&line) {
-                    buf.push(env.data);
-                    if buf.len() > MAX_RECENT_ENTRIES { buf.remove(0); }
-                }
+    fn new(path: PathBuf) -> io::Result<Self> {
+        let mut recent = VecDeque::with_capacity(MAX_RECENT_ENTRIES);
+        let mut reader = BufReader::new(File::open(&path)?);
+        let mut line = String::new();
+        for number in 1_u64.. {
+            line.clear();
+            let bytes = reader.read_line(&mut line).map_err(|err| {
+                io::Error::new(err.kind(), format!("reading line {number}: {err}"))
+            })?;
+            if bytes == 0 {
+                break;
             }
-            for vd in buf { lru.add(vd.target_number, vd); }
+            if !line.ends_with('\n') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("incomplete vote journal record at line {number}"),
+                ));
+            }
+            let env: VoteEnvelope = serde_json::from_str(&line).map_err(|err| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("line {number}: {err}"))
+            })?;
+            if recent.len() == MAX_RECENT_ENTRIES {
+                recent.pop_front();
+            }
+            recent.push_back(env.data);
         }
-        lru
-    }
-
-    fn new(path: PathBuf) -> Self {
-        let lru = Self::load_from_disk(&path);
-        Self { path, lru }
+        let mut lru = VoteDataLru::new(MAX_RECENT_ENTRIES);
+        for vote in recent {
+            lru.add(vote.target_number, vote);
+        }
+        Ok(Self { path, lru })
     }
 
     /// Check vote rules against the in-memory buffer.
-    /// Returns true if the vote is allowed under rules, along with the provided source/target context.
+    /// Returns true if the vote is allowed under rules, along with the provided source/target
+    /// context.
     pub fn under_rules(&self, source_number: u64, target_number: u64) -> bool {
         // Rule 1: must not publish two distinct votes for the same height
-        if self.lru.contains(target_number) { 
+        if self.lru.contains(target_number) {
             tracing::trace!(target: "bsc::vote", reason = "duplicate-height", target_number=target_number, "skip vote production");
-            return false; 
+            return false;
         }
 
         // Rule 2: must not vote within the span of its other votes
@@ -111,9 +122,9 @@ impl VoteJournal {
         }
         while block_number < target_number {
             if let Some(vd) = self.lru.get(block_number) {
-                if vd.source_number > source_number { 
+                if vd.source_number > source_number {
                     tracing::trace!(target: "bsc::vote", reason = "backward-window", block_number=block_number, source_number=source_number, vd.source_number=vd.source_number, "skip vote production");
-                    return false; 
+                    return false;
                 }
             }
             block_number += 1;
@@ -123,9 +134,9 @@ impl VoteJournal {
         let upper = target_number + UPPER_LIMIT_OF_VOTE_BLOCK_NUMBER;
         while bn <= upper {
             if let Some(vd) = self.lru.get(bn) {
-                if vd.source_number < source_number { 
+                if vd.source_number < source_number {
                     tracing::trace!(target: "bsc::vote", reason = "forward-window", block_number=bn, source_number=source_number, vd.source_number=vd.source_number, "skip vote production");
-                    return false; 
+                    return false;
                 }
             }
             bn += 1;
@@ -135,39 +146,75 @@ impl VoteJournal {
 
     /// Append a vote to the journal and update the in-memory cache.
     pub fn write_vote(&mut self, env: &VoteEnvelope) -> std::io::Result<()> {
+        // Re-check under the journal lock.
+        if !self.under_rules(env.data.source_number, env.data.target_number) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "vote violates journal rules",
+            ));
+        }
         // Allow memory-only mode via env toggle.
         let mem_only = std::env::var("BSC_VOTE_JOURNAL_MEMORY_ONLY")
-            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "True"))
-            .unwrap_or(false);
+            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "True"));
+        let mut written = Ok(());
         if !mem_only {
-            let mut file = Self::open_file_append(&self.path)?;
-            let line = serde_json::to_string(env).unwrap_or_else(|_| String::new());
-            if !line.is_empty() {
-                file.write_all(line.as_bytes())?;
-                file.write_all(b"\n")?;
-                file.flush()?;
+            let mut line = serde_json::to_string(env).map_err(std::io::Error::other)?;
+            line.push('\n');
+            let mut file = OpenOptions::new().append(true).open(&self.path)?;
+            // Roll back partial appends on error.
+            let len_before = file.metadata()?.len();
+            // Persist before the vote can leave the node.
+            written = file.write_all(line.as_bytes()).and_then(|()| file.sync_all());
+            if written.is_err() {
+                let _ = file.set_len(len_before);
             }
         }
+        // Claim the height once a write was attempted.
         self.lru.add(env.data.target_number, env.data);
-        Ok(())
+        written
     }
 }
 
-/// Global vote journal instance, initialized lazily on first use.
-static GLOBAL_JOURNAL: LazyLock<Mutex<VoteJournal>> = LazyLock::new(|| {
+/// Cache recovery errors as well as success: no caller may use partial vote history.
+static GLOBAL_JOURNAL: LazyLock<io::Result<Mutex<VoteJournal>>> = LazyLock::new(|| {
     let path = VoteJournal::resolve_default_path();
-    Mutex::new(VoteJournal::new(path))
+    VoteJournal::new(path.clone()).map(Mutex::new).map_err(|err| {
+        io::Error::new(err.kind(), format!("cannot recover vote journal {}: {err}", path.display()))
+    })
 });
 
+/// Recover the same journal used by the producer before node services start.
+pub fn initialize() -> io::Result<()> {
+    global().map(drop)
+}
+
 /// Get a guard to the global vote journal.
-pub fn global() -> std::sync::MutexGuard<'static, VoteJournal> { GLOBAL_JOURNAL.lock().expect("vote journal poisoned") }
+///
+/// The guard is deliberately held across the journal's file I/O in [`persist_vote`]: the
+/// rules check and the append have to be one atomic step, or two votes for the same height
+/// could both pass the check and be signed. The write is a single small append plus
+/// `sync_all`, and vote signing is once per block, so the contention is bounded.
+///
+/// Poisoning panics rather than recovering: a panic mid-`write_vote` can leave the in-memory
+/// height claim and the on-disk journal disagreeing, and silently continuing with that is how
+/// a double sign gets through.
+pub fn global() -> io::Result<std::sync::MutexGuard<'static, VoteJournal>> {
+    let journal =
+        GLOBAL_JOURNAL.as_ref().map_err(|err| io::Error::new(err.kind(), err.to_string()))?;
+    Ok(journal.lock().expect("vote journal poisoned"))
+}
 
 /// Helper for external modules to check the rules via global journal.
-pub fn under_rules(source_number: u64, target_number: u64) -> bool { global().under_rules(source_number, target_number) }
+pub fn under_rules(source_number: u64, target_number: u64) -> bool {
+    global().is_ok_and(|journal| journal.under_rules(source_number, target_number))
+}
 
 /// Helper for external modules to persist a signed vote via global journal.
-pub fn persist_vote(env: &VoteEnvelope) -> Result<(), String> {
-    global().write_vote(env).map_err(|e| format!("Failed to write vote journal: {e}"))
+///
+/// `io::Error` as-is: `AlreadyExists` = violates the journal rules (benign during a reorg),
+/// anything else = storage fault. A `String` would make those indistinguishable.
+pub fn persist_vote(env: &VoteEnvelope) -> std::io::Result<()> {
+    global()?.write_vote(env)
 }
 
 #[cfg(test)]
@@ -176,56 +223,79 @@ mod tests {
     use alloy_primitives::B256;
 
     fn tmp_path(name: &str) -> PathBuf {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("{}_{}.jsonl", name, ts))
+        let ts =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("{}_{}.jsonl", name, ts));
+        File::create_new(&path).unwrap();
+        path
     }
 
     fn mk_env(src_n: u64, src_h: B256, tgt_n: u64, tgt_h: B256) -> VoteEnvelope {
         VoteEnvelope {
             vote_address: Default::default(),
             signature: Default::default(),
-            data: VoteData { source_number: src_n, source_hash: src_h, target_number: tgt_n, target_hash: tgt_h },
+            data: VoteData {
+                source_number: src_n,
+                source_hash: src_h,
+                target_number: tgt_n,
+                target_hash: tgt_h,
+            },
         }
     }
 
     #[test]
     fn rule1_duplicate_height_disallowed() {
-        let path = tmp_path("journal_rule1");
-        let mut j = VoteJournal::new(path);
+        let mut j = VoteJournal::new(tmp_path("journal_rule1")).unwrap();
         let env = mk_env(90, B256::from([1u8; 32]), 100, B256::from([2u8; 32]));
+        let dup = mk_env(90, B256::from([1u8; 32]), 100, B256::from([3u8; 32]));
         j.write_vote(&env).unwrap();
         assert!(!j.under_rules(95, 100));
+        // write_vote itself must refuse, not just the pre-filter: the caller's check runs
+        // under a separate lock acquisition, so two tasks can both get past it.
+        let err = j.write_vote(&dup).expect_err("equivocating vote must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn open_failure_is_reported_and_not_recorded() {
+        // A journal removed after recovery cannot be opened for append. Only failures
+        // *before* any byte is written leave the journal untouched; a write or fsync that
+        // fails afterwards still claims the height (see `lru.add` in `write_vote`).
+        let path = tmp_path("journal_removed");
+        let mut j = VoteJournal::new(path.clone()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(j.write_vote(&mk_env(90, B256::ZERO, 100, B256::ZERO)).is_err());
+        assert!(j.under_rules(95, 100), "failed write must leave the journal untouched");
     }
 
     #[test]
     fn rule2_backward_across_span_disallowed() {
         let path = tmp_path("journal_rule2_back");
-        let mut j = VoteJournal::new(path);
+        let mut j = VoteJournal::new(path).unwrap();
         // Previous vote with target 125 and source 120
         let env = mk_env(120, B256::from([3u8; 32]), 125, B256::from([4u8; 32]));
         j.write_vote(&env).unwrap();
-        // New vote spans across: source 110, target 130 should be invalid (sees prior at 125 with higher source)
+        // New vote spans across: source 110, target 130 should be invalid (sees prior at 125 with
+        // higher source)
         assert!(!j.under_rules(110, 130));
     }
 
     #[test]
     fn rule2_forward_within_span_disallowed() {
         let path = tmp_path("journal_rule2_forward");
-        let mut j = VoteJournal::new(path);
+        let mut j = VoteJournal::new(path).unwrap();
         // Previous vote with target 110 and lower source 90
         let env = mk_env(90, B256::from([5u8; 32]), 110, B256::from([6u8; 32]));
         j.write_vote(&env).unwrap();
-        // New vote source 100, target 105: forward window includes 106..116; contains 110 with vd.source=90 < 100 => invalid
+        // New vote source 100, target 105: forward window includes 106..116; contains 110 with
+        // vd.source=90 < 100 => invalid
         assert!(!j.under_rules(100, 105));
     }
 
     #[test]
     fn allowed_vote_when_no_conflict() {
         let path = tmp_path("journal_ok");
-        let mut j = VoteJournal::new(path);
+        let mut j = VoteJournal::new(path).unwrap();
         // Old vote far behind
         let env = mk_env(80, B256::from([7u8; 32]), 90, B256::from([8u8; 32]));
         j.write_vote(&env).unwrap();
@@ -233,20 +303,35 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_an_incomplete_or_unreadable_history() {
+        let path = tmp_path("journal_recovery");
+        let good = serde_json::to_string(&mk_env(10, B256::ZERO, 20, B256::ZERO)).unwrap();
+        for tail in [b"{bad}\n".as_slice(), b"\xff\n", good.as_bytes()] {
+            std::fs::write(&path, [good.as_bytes(), b"\n", tail].concat()).unwrap();
+            let err = VoteJournal::new(path.clone()).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("line 2"), "{err}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(VoteJournal::new(path).err().unwrap().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn persistence_reloads_buffer() {
         let path = tmp_path("journal_persist");
         {
-            let mut j = VoteJournal::new(path.clone());
+            let mut j = VoteJournal::new(path.clone()).unwrap();
             let env1 = mk_env(10, B256::from([9u8; 32]), 20, B256::from([10u8; 32]));
             let env2 = mk_env(30, B256::from([11u8; 32]), 40, B256::from([12u8; 32]));
             j.write_vote(&env1).unwrap();
             j.write_vote(&env2).unwrap();
         }
         // Reopen
-        let j2 = VoteJournal::new(path);
+        let j2 = VoteJournal::new(path).unwrap();
         // Rule1: contains 40
         assert!(!j2.under_rules(35, 40));
-        // Rule2 forward: with source 35 target 33, forward window includes 34..44; 40 present with vd.source=30 < 35 => invalid
+        // Rule2 forward: with source 35 target 33, forward window includes 34..44; 40 present with
+        // vd.source=30 < 35 => invalid
         assert!(!j2.under_rules(35, 33));
     }
 }

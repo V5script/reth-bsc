@@ -1,13 +1,14 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::RwLock;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, RwLock},
+};
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex as ParkingMutex;
-use tokio::sync::broadcast;
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::{
+    sync::{broadcast, mpsc::UnboundedSender, oneshot},
+    task::JoinHandle,
+};
 
 use reth_network_api::PeerId;
 
@@ -17,8 +18,10 @@ use crate::node::network::blocks_by_range::{
 };
 use alloy_primitives::B256;
 use reth_network::Peers;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use tokio::time::timeout;
 
 /// Per-peer entry in [`REGISTRY`]. Tracks the negotiated `bsc/n` version so
@@ -28,6 +31,19 @@ struct PeerEntry {
     tx: UnboundedSender<BscCommand>,
     /// Negotiated bsc subprotocol version (1 or 2).
     version: u8,
+}
+
+/// A failed send only invalidates the channel used for that send.
+fn remove_peer_if_same_channel(
+    registry: &mut HashMap<PeerId, PeerEntry>,
+    peer: PeerId,
+    failed_tx: &UnboundedSender<BscCommand>,
+) -> bool {
+    if registry.get(&peer).is_some_and(|entry| entry.tx.same_channel(failed_tx)) {
+        registry.remove(&peer);
+        return true;
+    }
+    false
 }
 
 /// Global registry of active BSC protocol peers.
@@ -96,7 +112,6 @@ fn sync_pending_votes_to_peer(peer: PeerId, tx: UnboundedSender<BscCommand>) {
     }
 }
 
-
 /// Returns true if `peer` negotiated bsc/2 — required for `GetBlocksByRange`.
 pub fn is_v2_peer(peer: PeerId) -> bool {
     match REGISTRY.read() {
@@ -106,12 +121,10 @@ pub fn is_v2_peer(peer: PeerId) -> bool {
 }
 
 /// Snapshot of peers that negotiated bsc/2 (i.e. support `GetBlocksByRange`).
-pub fn list_v2_peers() -> Vec<PeerId> {
+#[cfg(test)]
+fn list_v2_peers() -> Vec<PeerId> {
     match REGISTRY.read() {
-        Ok(guard) => guard
-            .iter()
-            .filter_map(|(p, e)| (e.version >= 2).then_some(*p))
-            .collect(),
+        Ok(guard) => guard.iter().filter_map(|(p, e)| (e.version >= 2).then_some(*p)).collect(),
         Err(_) => Vec::new(),
     }
 }
@@ -126,8 +139,9 @@ const ANNOUNCER_LRU_CAP: u32 = 256;
 const MAX_ANNOUNCERS_PER_HASH: usize = 16;
 
 /// Per-hash announcers, used by `request_blocks_by_range_with_failover` to
-/// prefer peers known to have the block. On miss/empty the caller falls
-/// through to the v2 peer list.
+/// route requests to peers known to have the block. These are the only
+/// failover candidates besides the walked peer itself; see
+/// [`plan_v2_failover_peers`] for why there is no generic v2 fallback.
 static ANNOUNCERS: Lazy<ParkingMutex<schnellru::LruMap<B256, Vec<PeerId>, schnellru::ByLength>>> =
     Lazy::new(|| {
         ParkingMutex::new(schnellru::LruMap::new(schnellru::ByLength::new(ANNOUNCER_LRU_CAP)))
@@ -146,22 +160,35 @@ pub fn record_announcer(hash: B256, peer: PeerId) {
 
 /// Snapshot of peers that announced `hash` and currently negotiate bsc/2.
 pub fn list_announcers_for(hash: B256) -> Vec<PeerId> {
-    let raw: Vec<PeerId> = {
-        let mut g = ANNOUNCERS.lock();
-        match g.get(&hash) {
-            Some(list) => list.clone(),
-            None => return Vec::new(),
-        }
-    };
+    let raw = list_eth_announcers_for(hash);
     let v2: Vec<PeerId> = raw.into_iter().filter(|p| is_v2_peer(*p)).collect();
     if v2.is_empty() {
         tracing::trace!(
             target: "bsc::registry",
             %hash,
-            "announcer LRU hit but all entries are non-v2 or disconnected; falling back to v2 list"
+            "announcer LRU hit but all entries are non-v2 or disconnected"
         );
     }
     v2
+}
+
+/// Snapshot of all announcers, including peers without the bsc/2 capability.
+/// Standard ETH header/body requests do not require bsc/2.
+pub(crate) fn list_eth_announcers_for(hash: B256) -> Vec<PeerId> {
+    ANNOUNCERS.lock().get(&hash).cloned().unwrap_or_default()
+}
+
+/// Live bsc/2 announcers eligible for fetching an announced head's parents.
+/// A closed subprotocol sender cannot service a range even if its registry entry remains.
+pub(crate) fn list_live_v2_announcers_for(hash: B256) -> Vec<PeerId> {
+    let mut peers = list_announcers_for(hash);
+    match REGISTRY.read() {
+        Ok(registry) => {
+            peers.retain(|peer| registry.get(peer).is_some_and(|entry| !entry.tx.is_closed()))
+        }
+        Err(_) => peers.clear(),
+    }
+    peers
 }
 
 /// Initialize the proxyed peer IDs map from a list of peer IDs.
@@ -205,8 +232,8 @@ static REQ_COUNTER: Lazy<AtomicU64> = Lazy::new(|| AtomicU64::new(1));
 ///
 /// Defensive: rejects peers that did not negotiate bsc/2. `GetBlocksByRange`
 /// (msg 0x02) is unknown to bsc/1 peers — sending it gets us kicked with
-/// `SubprotocolSpecific`. Callers should normally pick from [`list_v2_peers`];
-/// this guard catches any bypass.
+/// `SubprotocolSpecific`. Callers must select a bsc/2 peer known to have the requested
+/// block; this guard catches protocol-version mismatches.
 pub async fn request_blocks_by_range(
     peer: PeerId,
     start_height: u64,
@@ -250,13 +277,7 @@ pub async fn request_blocks_by_range(
         // RLPx disconnect; the resulting reconnect re-runs `into_connection`
         // and re-registers a live tx via `register_peer`.
         let evicted = match REGISTRY.write() {
-            Ok(mut g) => match g.get(&peer) {
-                Some(entry) if entry.tx.same_channel(&tx) => {
-                    g.remove(&peer);
-                    true
-                }
-                _ => false,
-            },
+            Ok(mut g) => remove_peer_if_same_channel(&mut g, peer, &tx),
             Err(e) => {
                 tracing::error!(
                     target: "bsc::registry",
@@ -325,7 +346,7 @@ pub fn broadcast_votes(votes: Vec<crate::consensus::parlia::vote::VoteEnvelope>)
             std::collections::HashMap::new()
         };
 
-        let mut to_remove: Vec<PeerId> = Vec::new();
+        let mut failed_senders = Vec::new();
         for (peer, tx) in reg_snapshot {
             let peer_best_td = peer_info_map.get(&peer).and_then(|info| info.best_td);
             let allow = should_allow_vote_broadcast(
@@ -349,16 +370,16 @@ pub fn broadcast_votes(votes: Vec<crate::consensus::parlia::vote::VoteEnvelope>)
 
             tracing::trace!(target: "bsc::vote", peer=%peer, allow=allow, is_proxyed=is_proxyed_peer(&peer), "broadcast votes to peer");
             if allow && tx.send(BscCommand::Votes(Arc::clone(&votes_arc))).is_err() {
-                tracing::trace!(target: "bsc::vote", peer=%peer, "failed to send votes to peer, remove from registry");
-                to_remove.push(peer);
+                tracing::trace!(target: "bsc::vote", peer=%peer, "failed to send votes to peer");
+                failed_senders.push((peer, tx));
             }
         }
 
-        if !to_remove.is_empty() {
+        if !failed_senders.is_empty() {
             match REGISTRY.write() {
                 Ok(mut guard) => {
-                    for peer in to_remove {
-                        guard.remove(&peer);
+                    for (peer, failed_tx) in failed_senders {
+                        remove_peer_if_same_channel(&mut guard, peer, &failed_tx);
                     }
                 }
                 Err(e) => {
@@ -448,7 +469,8 @@ pub fn spawn_evn_refresh_listener() {
                         }
                         tracing::info!(target: "bsc::evn", marked = marked, nodeids = ?nodeids, "Applied on-chain EVN NodeIDs to peers");
 
-                        // Start periodic refresh every 60s to apply on-chain NodeIDs to existing peers
+                        // Start periodic refresh every 60s to apply on-chain NodeIDs to existing
+                        // peers
                         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
                         loop {
                             ticker.tick().await;
@@ -484,12 +506,20 @@ pub fn spawn_evn_refresh_listener() {
     }
 }
 
-/// Failover plan for `GetBlocksByRange` — only bsc/2 peers eligible.
-/// Order: `preferred` (if bsc/2), `announcers`, then remaining v2 peers.
-/// Duplicates are removed and the result is truncated to `max_attempts`.
+/// Failover plan for `GetBlocksByRange` — only peers with a reason to have
+/// the block are eligible: `preferred` (the peer the caller is walking, if
+/// bsc/2) followed by `announcers` of the requested hash. Duplicates are
+/// removed and the result is truncated to `max_attempts`.
 ///
-/// `announcers` should already be v2-filtered (see [`list_announcers_for`]);
-/// empty `announcers` falls back to the v2 list alone.
+/// `announcers` should already be v2-filtered (see [`list_announcers_for`]).
+///
+/// Deliberately NOT a fallback to the general v2 peer list: a peer that
+/// never announced the hash has no reason to have the block, and geth
+/// answers `GetBlocksByRange` for an unknown start block with an error
+/// followed by a `DiscSubprotocolError` disconnect — misrouting the request
+/// converts a routine gap-fill into losing a peer. An empty plan is the
+/// correct outcome; the caller's cooldown and the far-behind pipeline
+/// trigger cover the gap.
 pub(crate) fn plan_v2_failover_peers(
     preferred: PeerId,
     announcers: Vec<PeerId>,
@@ -503,7 +533,7 @@ pub(crate) fn plan_v2_failover_peers(
     if v2_peers.contains(&preferred) {
         out.push(preferred);
     }
-    for p in announcers.into_iter().chain(v2_peers) {
+    for p in announcers {
         if out.len() >= max_attempts {
             break;
         }
@@ -514,58 +544,115 @@ pub(crate) fn plan_v2_failover_peers(
     out
 }
 
-/// Like [`request_blocks_by_range`], but rotates through other bsc/2 peers on
-/// `Err` or empty response. Returns the first non-empty success, otherwise
-/// the last seen result (preserving the original error for diagnostics).
-///
-/// Candidates are restricted to bsc/2 peers; see [`plan_v2_failover_peers`].
+/// Fetch from the walked peer and live hash announcers with bounded hedged requests.
+/// Re-read candidates while waiting: a newly received announcement may provide a faster peer.
+/// Each request has its own timeout; the hop ends by `timeout + delay * (attempts - 1)`.
+/// Dropping the winning hop cancels all remaining waiters (late packets are ignored).
 pub async fn request_blocks_by_range_with_failover(
     preferred: PeerId,
-    start_height: u64,
-    start_hash: B256,
+    target: reth_eth_wire::BlockHashNumber,
     count: u64,
     timeout_dur: Duration,
     max_attempts: usize,
+    fallback_delay: Duration,
+    chain_spec: &crate::chainspec::BscChainSpec,
 ) -> Result<BlocksByRangePacket, String> {
-    let announcers = list_announcers_for(start_hash);
-    let peers = plan_v2_failover_peers(preferred, announcers, list_v2_peers(), max_attempts);
-    if peers.is_empty() {
-        return Err("no bsc/2 peers available for range request".to_string());
-    }
-
-    let mut last: Result<BlocksByRangePacket, String> =
-        Err("uninitialised failover".to_string());
-    for (idx, peer) in peers.iter().enumerate() {
-        match request_blocks_by_range(*peer, start_height, start_hash, count, timeout_dur).await {
-            Ok(resp) if !resp.blocks.is_empty() => return Ok(resp),
-            Ok(empty_resp) => {
-                tracing::debug!(
-                    target: "bsc_protocol",
-                    %peer,
-                    attempt = idx + 1,
-                    total = peers.len(),
-                    start_height,
-                    %start_hash,
-                    "Empty BlocksByRange response, trying next peer"
-                );
-                last = Ok(empty_resp);
-            }
-            Err(err) => {
-                tracing::debug!(
-                    target: "bsc_protocol",
-                    %peer,
-                    attempt = idx + 1,
-                    total = peers.len(),
-                    start_height,
-                    %start_hash,
-                    %err,
-                    "BlocksByRange request failed, trying next peer"
-                );
-                last = Err(err);
+    use futures::{stream::FuturesUnordered, StreamExt};
+    let reth_eth_wire::BlockHashNumber { number: start_height, hash: start_hash } = target;
+    let mut attempted = HashSet::new();
+    let mut pending = FuturesUnordered::new();
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout_dur + fallback_delay * max_attempts.saturating_sub(1) as u32;
+    let mut next_launch = started;
+    let mut last = Err("no bsc/2 peers available for range request".to_string());
+    loop {
+        let now = tokio::time::Instant::now();
+        if attempted.len() < max_attempts && now >= next_launch {
+            let live = REGISTRY
+                .read()
+                .map(|registry| {
+                    registry
+                        .iter()
+                        .filter_map(|(peer, entry)| {
+                            (entry.version >= 2 && !entry.tx.is_closed()).then_some(*peer)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let peers = plan_v2_failover_peers(
+                preferred,
+                list_live_v2_announcers_for(start_hash),
+                live,
+                max_attempts,
+            );
+            if let Some(peer) = peers.into_iter().find(|peer| !attempted.contains(peer)) {
+                attempted.insert(peer);
+                if attempted.len() > 1 {
+                    tracing::debug!(target: "bsc::fork_recover", start_height, %start_hash, %peer,
+                        attempt = attempted.len(), elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Starting ancestor hedge");
+                }
+                pending.push(async move {
+                    let mut response =
+                        request_blocks_by_range(peer, start_height, start_hash, count, timeout_dur)
+                            .await?;
+                    // Validate the full backward hash walk before letting a peer win the race.
+                    if response.blocks.len() as u64 > count {
+                        return Err("range response exceeds requested count".to_string());
+                    }
+                    let (mut hash, mut height) = (start_hash, start_height);
+                    for block in &mut response.blocks {
+                        if block.header.number != height || block.header.hash_slow() != hash {
+                            return Err(
+                                "range response does not match requested ancestry".to_string()
+                            );
+                        }
+                        super::super::block_import::head_fetch::validate_block(
+                            block,
+                            &reth_eth_wire::BlockHashNumber { hash, number: height },
+                            chain_spec,
+                        )
+                        .map_err(|error| format!("{error:#}"))?;
+                        hash = block.header.parent_hash;
+                        height = height.saturating_sub(1);
+                    }
+                    Ok((response, peer))
+                });
+                next_launch = now + fallback_delay;
             }
         }
+        if attempted.len() >= max_attempts && pending.is_empty() {
+            return last;
+        }
+        tokio::select! {
+            biased;
+            response = pending.next(), if !pending.is_empty() => {
+                match response.expect("nonempty requests") {
+                    Ok((response, peer)) if !response.blocks.is_empty() => {
+                        if started.elapsed() >= Duration::from_millis(500) || attempted.len() > 1 {
+                            tracing::info!(target: "bsc::fork_recover", start_height, %start_hash,
+                                preferred = %preferred, winner = %peer, attempts = attempted.len(),
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                "Ancestor range completed");
+                        }
+                        return Ok(response);
+                    }
+                    Ok((response, _)) => last = Ok(response),
+                    Err(error) => last = Err(error),
+                }
+                // Errors/empty results permit immediate failover, retaining pending hedges.
+                next_launch = tokio::time::Instant::now();
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::warn!(target: "bsc::fork_recover", start_height, %start_hash,
+                    %preferred, attempts = attempted.len(), elapsed_ms = started.elapsed().as_millis() as u64,
+                    error = ?last.as_ref().err(), "Ancestor range exhausted its hop deadline");
+                return last;
+            },
+            // Poll only local registry state; network probes remain asynchronous.
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
     }
-    last
 }
 
 #[cfg(test)]
@@ -581,6 +668,34 @@ mod version_tests {
         B512::repeat_byte(byte)
     }
 
+    #[test]
+    fn failed_send_cleanup_preserves_reconnected_sender() {
+        let peer = pid(1);
+        let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = HashMap::from([(peer, PeerEntry { tx: old_tx, version: 2 })]);
+        let snapshot_tx = registry[&peer].tx.clone();
+        drop(old_rx);
+
+        let (new_tx, mut new_rx) = tokio::sync::mpsc::unbounded_channel();
+        registry.insert(peer, PeerEntry { tx: new_tx, version: 2 });
+        assert!(!remove_peer_if_same_channel(&mut registry, peer, &snapshot_tx));
+
+        registry[&peer].tx.send(BscCommand::Votes(Arc::default())).unwrap();
+        assert!(matches!(new_rx.try_recv(), Ok(BscCommand::Votes(_))));
+    }
+
+    #[test]
+    fn failed_send_cleanup_removes_current_sender() {
+        let peer = pid(1);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = HashMap::from([(peer, PeerEntry { tx, version: 2 })]);
+        let snapshot_tx = registry[&peer].tx.clone();
+        drop(rx);
+
+        assert!(remove_peer_if_same_channel(&mut registry, peer, &snapshot_tx));
+        assert!(!registry.contains_key(&peer));
+    }
+
     /// Drops the test peer from the global registry on test exit so that
     /// subsequent tests (or repeated runs) start clean.
     struct TestPeerGuard(PeerId);
@@ -589,6 +704,148 @@ mod version_tests {
             if let Ok(mut g) = REGISTRY.write() {
                 g.remove(&self.0);
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedged_range_discovers_new_announcers_rejects_bad_walk_and_cancels_losers() {
+        use std::future::Future;
+        let spec = crate::chainspec::BscChainSpec::from(crate::chainspec::bsc::bsc_mainnet());
+        let block = crate::BscBlock {
+            header: alloy_consensus::Header {
+                number: 100,
+                extra_data: B256::random().to_vec().into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let hash = block.header.hash_slow();
+        let _hash_guard = TestHashGuard(hash);
+        let peers = [
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+        ];
+        let _guards = peers.map(TestPeerGuard);
+        let mut receivers = Vec::new();
+        for (index, peer) in peers.iter().enumerate() {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            register_peer(*peer, tx, if index == 4 { 1 } else { 2 });
+            receivers.push(rx);
+        }
+        record_announcer(hash, peers[4]); // v1 is ineligible even though it announced.
+        let request = request_blocks_by_range_with_failover(
+            peers[0],
+            reth_eth_wire::BlockHashNumber { number: 100, hash },
+            4,
+            Duration::from_secs(5),
+            3,
+            Duration::from_millis(200),
+            &spec,
+        );
+        tokio::pin!(request);
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        let BscCommand::GetBlocksByRange(_, stalled) = receivers[0].try_recv().unwrap() else {
+            panic!("first request")
+        };
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            receivers.iter_mut().skip(1).all(|rx| rx.try_recv().is_err()),
+            "unannounced v2 and announced v1 peers must not be queried"
+        );
+        record_announcer(hash, peers[1]); // Arrived after the request began.
+        tokio::time::advance(Duration::from_millis(25)).await;
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        let BscCommand::GetBlocksByRange(req, reply) = receivers[1].try_recv().unwrap() else {
+            panic!("dynamic hedge")
+        };
+        let mut wrong = block.clone();
+        wrong.header.number -= 1;
+        reply
+            .send(Ok(BlocksByRangePacket { request_id: req.request_id, blocks: vec![wrong] }))
+            .unwrap();
+        record_announcer(hash, peers[2]);
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        let BscCommand::GetBlocksByRange(req, reply) = receivers[2].try_recv().unwrap() else {
+            panic!("bad reply must permit immediate next candidate")
+        };
+        reply
+            .send(Ok(BlocksByRangePacket {
+                request_id: req.request_id,
+                blocks: vec![block.clone()],
+            }))
+            .unwrap();
+        assert_eq!(request.await.unwrap().blocks, vec![block]);
+        assert!(stalled.is_closed(), "winning hedge drops the original slow waiter");
+        assert!(stalled.send(Err("late response".into())).is_err());
+        assert!(receivers[3].try_recv().is_err());
+        assert!(receivers[4].try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn range_failover_retries_missing_sidecars_from_another_announcer() {
+        use crate::node::network::data_availability::tests::blob_block;
+        let spec = crate::chainspec::BscChainSpec::from(
+            reth_chainspec::ChainSpecBuilder::mainnet().cancun_activated().build(),
+        );
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        use reth_primitives_traits::BlockBody;
+        let mut block = blob_block(now);
+        block.header.transactions_root = block.body.calculate_tx_root();
+        let hash = block.header.hash_slow();
+        for sidecar in block.body.sidecars.as_mut().unwrap() {
+            sidecar.block_hash = hash;
+        }
+        let _hash_guard = TestHashGuard(hash);
+        let peers = [PeerId::random(), PeerId::random()];
+        let _guards = peers.map(TestPeerGuard);
+        let mut tasks = Vec::new();
+        for (index, peer) in peers.into_iter().enumerate() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            register_peer(peer, tx, 2);
+            record_announcer(hash, peer);
+            let mut reply = block.clone();
+            if index == 0 {
+                reply.body.sidecars = None;
+            }
+            tasks.push(tokio::spawn(async move {
+                while let Some(command) = rx.recv().await {
+                    if let BscCommand::GetBlocksByRange(request, responder) = command {
+                        responder
+                            .send(Ok(BlocksByRangePacket {
+                                request_id: request.request_id,
+                                blocks: vec![reply],
+                            }))
+                            .unwrap();
+                        return;
+                    }
+                }
+                panic!("peer was never requested");
+            }));
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            request_blocks_by_range_with_failover(
+                peers[0],
+                reth_eth_wire::BlockHashNumber { number: block.header.number, hash },
+                1,
+                Duration::from_secs(1),
+                2,
+                Duration::from_millis(200),
+                &spec,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.blocks, vec![block]);
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
         }
     }
 
@@ -753,6 +1010,7 @@ mod version_tests {
 
         // Only the v2-and-still-registered peer survives the filter.
         assert_eq!(list_announcers_for(h), vec![v2_peer]);
+        assert_eq!(list_eth_announcers_for(h), vec![v2_peer, v1_peer, ghost_peer]);
     }
 
     #[test]
@@ -779,22 +1037,23 @@ mod failover_tests {
         assert!(plan.is_empty());
     }
 
-    // ---- plan_v2_failover_peers: legacy (no announcer) tests ----
+    // ---- plan_v2_failover_peers: no-announcer tests ----
 
     #[test]
-    fn plan_v2_keeps_v2_preferred_at_head() {
-        let plan =
-            plan_v2_failover_peers(pid(1), vec![], vec![pid(1), pid(2), pid(3)], 3);
-        assert_eq!(plan, vec![pid(1), pid(2), pid(3)]);
+    fn plan_v2_preferred_alone_when_no_announcers() {
+        // No announcers recorded: the walked peer is the only candidate.
+        // Other v2 peers never announced the hash and must not be asked.
+        let plan = plan_v2_failover_peers(pid(1), vec![], vec![pid(1), pid(2), pid(3)], 3);
+        assert_eq!(plan, vec![pid(1)]);
     }
 
     #[test]
-    fn plan_v2_drops_non_v2_preferred() {
-        // preferred (v1) is NOT in the v2 list → must not appear in the plan.
-        let plan =
-            plan_v2_failover_peers(pid(9), vec![], vec![pid(2), pid(3), pid(4)], 3);
-        assert_eq!(plan, vec![pid(2), pid(3), pid(4)]);
-        assert!(!plan.contains(&pid(9)));
+    fn plan_v2_non_v2_preferred_and_no_announcers_yields_empty_plan() {
+        // preferred (v1) is NOT in the v2 list and nobody announced the
+        // hash → nobody is known to have the block → empty plan, no blind
+        // fallback to unrelated v2 peers.
+        let plan = plan_v2_failover_peers(pid(9), vec![], vec![pid(2), pid(3), pid(4)], 3);
+        assert!(plan.is_empty());
     }
 
     #[test]
@@ -804,51 +1063,46 @@ mod failover_tests {
     }
 
     #[test]
-    fn plan_v2_respects_max_attempts_on_non_v2_path() {
-        let plan =
-            plan_v2_failover_peers(pid(9), vec![], vec![pid(2), pid(3), pid(4)], 2);
+    fn plan_v2_respects_max_attempts_on_announcer_path() {
+        let plan = plan_v2_failover_peers(
+            pid(9),
+            vec![pid(2), pid(3), pid(4)],
+            vec![pid(2), pid(3), pid(4)],
+            2,
+        );
         assert_eq!(plan, vec![pid(2), pid(3)]);
     }
 
     // ---- plan_v2_failover_peers: announcer-aware tests ----
 
     #[test]
-    fn plan_v2_announcers_come_before_other_v2_peers() {
-        // Announcers (already v2-filtered by the caller) are tried before
-        // the rest of the v2 list, regardless of their position in v2_peers.
+    fn plan_v2_candidates_are_preferred_then_announcers_only() {
+        // Order: preferred → announcers. v2 peers that never announced the
+        // hash (pid 2, pid 4) are not candidates.
         let plan = plan_v2_failover_peers(
             pid(1),
-            vec![pid(3)],                            // announcer
-            vec![pid(1), pid(2), pid(3), pid(4)],    // full v2 list
+            vec![pid(3)],                         // announcer
+            vec![pid(1), pid(2), pid(3), pid(4)], // full v2 list
             4,
         );
-        // Order: preferred → announcer → remaining v2.
-        assert_eq!(plan, vec![pid(1), pid(3), pid(2), pid(4)]);
+        assert_eq!(plan, vec![pid(1), pid(3)]);
     }
 
     #[test]
     fn plan_v2_preferred_takes_precedence_over_announcers() {
         // Even if `preferred` is not the first announcer, when it's in the
         // v2 list it leads.
-        let plan = plan_v2_failover_peers(
-            pid(1),
-            vec![pid(2), pid(3)],
-            vec![pid(1), pid(2), pid(3)],
-            3,
-        );
+        let plan =
+            plan_v2_failover_peers(pid(1), vec![pid(2), pid(3)], vec![pid(1), pid(2), pid(3)], 3);
         assert_eq!(plan, vec![pid(1), pid(2), pid(3)]);
     }
 
     #[test]
-    fn plan_v2_dedups_across_preferred_announcers_and_v2() {
-        // A peer appearing in all three sources only shows up once.
-        let plan = plan_v2_failover_peers(
-            pid(1),
-            vec![pid(1), pid(2)],
-            vec![pid(1), pid(2), pid(3)],
-            3,
-        );
-        assert_eq!(plan, vec![pid(1), pid(2), pid(3)]);
+    fn plan_v2_dedups_preferred_across_announcers() {
+        // A peer appearing as both preferred and announcer shows up once.
+        let plan =
+            plan_v2_failover_peers(pid(1), vec![pid(1), pid(2)], vec![pid(1), pid(2), pid(3)], 3);
+        assert_eq!(plan, vec![pid(1), pid(2)]);
     }
 
     #[test]
@@ -864,16 +1118,11 @@ mod failover_tests {
 
     #[test]
     fn plan_v2_announcers_only_when_preferred_not_v2() {
-        // Non-v2 preferred is dropped; announcers (v2) lead the plan.
-        let plan = plan_v2_failover_peers(
-            pid(9),
-            vec![pid(3), pid(4)],
-            vec![pid(2), pid(3), pid(4)],
-            3,
-        );
-        assert_eq!(plan, vec![pid(3), pid(4), pid(2)]);
+        // Non-v2 preferred is dropped; announcers (v2) form the whole plan.
+        let plan =
+            plan_v2_failover_peers(pid(9), vec![pid(3), pid(4)], vec![pid(2), pid(3), pid(4)], 3);
+        assert_eq!(plan, vec![pid(3), pid(4)]);
     }
-
 }
 
 #[cfg(test)]
@@ -901,12 +1150,7 @@ mod tests {
 
     #[test]
     fn allow_vote_broadcast_when_td_missing() {
-        assert!(should_allow_vote_broadcast(
-            false,
-            Some(10_000u128),
-            None,
-            1000
-        ));
+        assert!(should_allow_vote_broadcast(false, Some(10_000u128), None, 1000));
         assert!(should_allow_vote_broadcast(
             false,
             None,

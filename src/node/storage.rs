@@ -1,19 +1,25 @@
-use crate::{BscBlock, BscBlockBody, BscPrimitives};
-use crate::node::primitives::BscBlobTransactionSidecar;
+use crate::{
+    node::{
+        network::data_availability::validate_sidecar_for_storage,
+        primitives::BscBlobTransactionSidecar,
+    },
+    BscBlock, BscBlockBody, BscPrimitives,
+};
 use alloy_consensus::BlockHeader;
-use alloy_eips::eip2718::{EIP4844_TX_TYPE_ID, Typed2718};
-use alloy_eips::eip7594::BlobTransactionSidecarVariant;
+use alloy_eips::{
+    eip2718::{Typed2718, EIP4844_TX_TYPE_ID},
+    eip7594::BlobTransactionSidecarVariant,
+};
 use alloy_primitives::B256;
 use reth_chainspec::EthereumHardforks;
 use reth_db::transaction::{DbTx, DbTxMut};
 use reth_provider::{
     providers::{ChainStorage, NodeTypesForProvider},
     BlockBodyReader, BlockBodyWriter, ChainSpecProvider, ChainStorageReader, ChainStorageWriter,
-    DBProvider, DatabaseProvider, EthStorage, ProviderResult, ReadBodyInput,
+    DBProvider, DatabaseProvider, EthStorage, ProviderError, ProviderResult, ReadBodyInput,
 };
 use reth_transaction_pool::blobstore::BlobStore;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -30,56 +36,56 @@ where
     ) -> ProviderResult<()> {
         let (eth_bodies, sidecar_entries): (Vec<_>, Vec<_>) = bodies
             .into_iter()
-            .map(|(block_number, body)| {
-                let inner = body.map(|b| &b.inner);
-                let sidecars = body.and_then(|b| b.sidecars.as_ref());
-                ((block_number, inner), (block_number, sidecars))
-            })
+            .map(|(number, body)| ((number, body.map(|b| &b.inner)), (number, body)))
             .unzip();
         self.0.write_block_bodies(provider, eth_bodies)?;
+        let first_block = sidecar_entries.first().map(|(number, _)| *number);
+        let last_block = sidecar_entries.last().map(|(number, _)| *number);
 
         // Write blob sidecars to the blob store keyed by tx hash.
         if let Some(blob_store) = crate::shared::get_global_blob_store() {
-            let mut to_insert: Vec<(B256, BlobTransactionSidecarVariant)> = Vec::new();
-            for (_, sidecars) in &sidecar_entries {
-                if let Some(sidecars) = sidecars {
-                    for sidecar in sidecars.iter() {
-                        to_insert.push((
-                            sidecar.tx_hash,
-                            BlobTransactionSidecarVariant::Eip4844(sidecar.inner.clone()),
-                        ));
-                    }
-                }
-            }
+            let to_insert = verified_sidecars(&sidecar_entries);
             if !to_insert.is_empty() {
                 let tx_hashes: Vec<_> = to_insert.iter().map(|(h, _)| *h).collect();
-                match blob_store.insert_all(to_insert) {
-                    Ok(()) => {
-                        tracing::debug!(
-                            target: "bsc::storage",
-                            ?tx_hashes,
-                            "blob_store_write: inserted sidecars"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "bsc::storage",
-                            ?tx_hashes,
-                            "blob_store_write: failed to insert sidecars: {e}"
-                        );
-                    }
+                if let Err(error) = blob_store
+                    .insert_all(to_insert.into_iter().map(|(h, s)| (h, s.into())).collect())
+                {
+                    tracing::warn!(
+                        target: "bsc::storage",
+                        first_block,
+                        last_block,
+                        sidecar_count = tx_hashes.len(),
+                        ?tx_hashes,
+                        %error,
+                        "blob_store_write: failed to insert sidecars; aborting block body write"
+                    );
+                    return Err(ProviderError::other(error));
                 }
+                tracing::debug!(
+                    target: "bsc::storage",
+                    first_block,
+                    last_block,
+                    sidecar_count = tx_hashes.len(),
+                    ?tx_hashes,
+                    "blob_store_write: inserted sidecars"
+                );
             }
+        } else if sidecar_entries
+            .iter()
+            .any(|(_, body)| body.and_then(|b| b.sidecars.as_ref()).is_some_and(|s| !s.is_empty()))
+        {
+            tracing::warn!(
+                target: "bsc::storage",
+                first_block,
+                last_block,
+                "blob_store_write: blob store unavailable; sidecars not written"
+            );
         }
 
         Ok(())
     }
 
-    fn remove_block_bodies_above(
-        &self,
-        provider: &Provider,
-        block: u64,
-    ) -> ProviderResult<()> {
+    fn remove_block_bodies_above(&self, provider: &Provider, block: u64) -> ProviderResult<()> {
         self.0.remove_block_bodies_above(provider, block)?;
         // Blob store cleanup is handled by the pool maintenance task (finality-based eviction).
         Ok(())
@@ -112,7 +118,7 @@ where
 
         let eth_bodies = self.0.read_block_bodies(provider, inputs)?;
 
-        let blob_store = crate::shared::get_global_blob_store().cloned();
+        let blob_store = crate::shared::get_global_blob_store();
         let bodies = eth_bodies
             .into_iter()
             .zip(block_info)
@@ -123,34 +129,25 @@ where
                     .filter(|(_, (_, ty))| *ty == EIP4844_TX_TYPE_ID)
                     .map(|(idx, (hash, _))| (*hash, idx as u64))
                     .collect();
-                let blob_tx_hashes: Vec<B256> = blob_txs.iter().map(|(h, _)| *h).collect();
                 let sidecars = if blob_txs.is_empty() {
                     None
                 } else {
-                    blob_store.as_ref().and_then(|store| {
+                    blob_store.and_then(|store| {
                         read_sidecars_from_blob_store(store, block_number, block_hash, &blob_txs)
                     })
                 };
-                if !blob_tx_hashes.is_empty() {
-                    let found = sidecars.as_ref().map_or(0, |s| s.len());
+                if !blob_txs.is_empty() {
                     tracing::debug!(
                         target: "bsc::storage",
                         block_number,
                         ?block_hash,
-                        ?blob_tx_hashes,
-                        found,
+                        ?blob_txs,
+                        expected = blob_txs.len(),
+                        found = sidecars.as_ref().map_or(0, Vec::len),
+                        found_tx_hashes = ?sidecars.iter().flatten().map(|s| s.tx_hash).collect::<Vec<_>>(),
                         blob_store_available = blob_store.is_some(),
                         "blob_store_read: queried sidecars for blob txs"
                     );
-                    if found == 0 {
-                        tracing::warn!(
-                            target: "bsc::storage",
-                            block_number,
-                            ?block_hash,
-                            ?blob_tx_hashes,
-                            "blob_store_read: block has blob txs but no sidecars found!"
-                        );
-                    }
                 }
                 BscBlockBody { inner, sidecars }
             })
@@ -161,6 +158,38 @@ where
 
 /// Look up blob sidecars from the blob store.
 /// `blob_txs` contains `(tx_hash, tx_index_in_block)` pairs — only type-3 txs.
+/// Sidecars from `bodies` that may be stored, dropping any that do not match their
+/// body.
+///
+/// The blob store overwrites by tx hash and its contents are served as canonical,
+/// so an unchecked sidecar here would replace genuine data with a peer's bytes.
+/// A mismatch drops the sidecar rather than failing the write: the body itself is
+/// valid, and failing would stall the stage on data the header does not commit to.
+fn verified_sidecars(
+    bodies: &[(u64, Option<&BscBlockBody>)],
+) -> Vec<(B256, BlobTransactionSidecarVariant)> {
+    let mut verified = Vec::new();
+    for (block_number, body) in bodies {
+        let Some(body) = body else { continue };
+        for sidecar in body.sidecars.iter().flatten() {
+            match validate_sidecar_for_storage(body, *block_number, sidecar) {
+                Ok(()) => verified.push((
+                    sidecar.tx_hash,
+                    BlobTransactionSidecarVariant::Eip4844(sidecar.inner.clone()),
+                )),
+                Err(error) => tracing::warn!(
+                    target: "bsc::storage",
+                    block_number,
+                    tx_hash = %sidecar.tx_hash,
+                    error = %format_args!("{error:#}"),
+                    "blob_store_write: dropping sidecar that does not match its block"
+                ),
+            }
+        }
+    }
+    verified
+}
+
 fn read_sidecars_from_blob_store(
     blob_store: &Arc<dyn BlobStore>,
     block_number: u64,
@@ -168,7 +197,18 @@ fn read_sidecars_from_blob_store(
     blob_txs: &[(B256, u64)],
 ) -> Option<Vec<BscBlobTransactionSidecar>> {
     let tx_hashes: Vec<B256> = blob_txs.iter().map(|(h, _)| *h).collect();
-    let blobs = blob_store.get_all(tx_hashes).ok()?;
+    let blobs = blob_store
+        .get_all(tx_hashes)
+        .inspect_err(|error| {
+            tracing::warn!(
+                target: "bsc::storage",
+                block_number,
+                ?block_hash,
+                error = %error,
+                "blob_store_read: failed to query sidecars"
+            );
+        })
+        .ok()?;
     if blobs.is_empty() {
         return None;
     }
@@ -183,6 +223,7 @@ fn read_sidecars_from_blob_store(
                     tracing::warn!(
                         target: "bsc::storage",
                         block_number,
+                        ?block_hash,
                         ?tx_hash,
                         "blob_store_read: sidecar is NOT Eip4844 variant, skipping"
                     );
@@ -190,20 +231,11 @@ fn read_sidecars_from_blob_store(
                 }
             };
             let tx_index = *hash_to_idx.get(&tx_hash)?;
-            tracing::debug!(
-                target: "bsc::storage",
-                block_number,
-                ?tx_hash,
-                tx_index,
-                blobs = inner.blobs.len(),
-                commitments = inner.commitments.len(),
-                proofs = inner.proofs.len(),
-                "blob_store_read: sidecar detail"
-            );
             if inner.blobs.is_empty() || inner.commitments.is_empty() || inner.proofs.is_empty() {
                 tracing::error!(
                     target: "bsc::storage",
                     block_number,
+                    ?block_hash,
                     ?tx_hash,
                     blobs = inner.blobs.len(),
                     commitments = inner.commitments.len(),
@@ -227,7 +259,11 @@ fn read_sidecars_from_blob_store(
     // match the tx position in the block.
     sidecars.sort_unstable_by_key(|s| s.tx_index);
 
-    if sidecars.is_empty() { None } else { Some(sidecars) }
+    if sidecars.is_empty() {
+        None
+    } else {
+        Some(sidecars)
+    }
 }
 
 impl ChainStorage<BscPrimitives> for BscStorage {
@@ -249,5 +285,64 @@ impl ChainStorage<BscPrimitives> for BscStorage {
         Types: NodeTypesForProvider<Primitives = BscPrimitives>,
     {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::network::data_availability::tests::blob_block;
+    use alloy_eips::eip4844::builder::{SidecarBuilder, SimpleCoder};
+
+    fn stored_tx_hashes(block: &BscBlock) -> Vec<B256> {
+        verified_sidecars(&[(block.header.number, Some(&block.body))])
+            .into_iter()
+            .map(|(tx_hash, _)| tx_hash)
+            .collect()
+    }
+
+    /// SRC-2715: the staged body downloader writes sidecars that no data-availability
+    /// check has seen. A peer can return the genuine transactions, which satisfy
+    /// the transaction root, beside forged sidecars that keep each real tx hash.
+    /// Those must never reach the blob store, which serves them as canonical.
+    #[test]
+    fn only_sidecars_matching_their_body_are_stored() {
+        let block = blob_block(100);
+        let sidecars = block.body.sidecars.clone().unwrap();
+        assert_eq!(
+            stored_tx_hashes(&block),
+            sidecars.iter().map(|s| s.tx_hash).collect::<Vec<_>>(),
+            "genuine sidecars are stored",
+        );
+
+        // KZG-valid, but for other data: the commitment cannot match the
+        // transaction's versioned hash.
+        let other = SidecarBuilder::<SimpleCoder>::from_slice(b"forged blob").build_4844().unwrap();
+        let legacy_tx_hash = *block.body.inner.transactions[0].hash();
+        type Forge = Box<dyn Fn(&mut BscBlobTransactionSidecar)>;
+        let cases: Vec<(&str, Forge)> = vec![
+            ("blob byte", Box::new(|s| s.inner.blobs[0][31] ^= 1)),
+            ("other valid blob", Box::new(move |s| s.inner = other.clone())),
+            ("tx index", Box::new(|s| s.tx_index = 0)),
+            (
+                "legacy tx",
+                Box::new(move |s| {
+                    s.tx_index = 0;
+                    s.tx_hash = legacy_tx_hash;
+                }),
+            ),
+            ("out of range index", Box::new(|s| s.tx_index = u64::MAX)),
+            ("block number", Box::new(|s| s.block_number += 1)),
+            ("version", Box::new(|s| s.version = 1)),
+        ];
+        for (name, forge) in cases {
+            let mut forged = block.clone();
+            forge(&mut forged.body.sidecars.as_mut().unwrap()[0]);
+            assert_eq!(
+                stored_tx_hashes(&forged),
+                vec![sidecars[1].tx_hash],
+                "{name}: the forged sidecar is dropped and its genuine sibling kept",
+            );
+        }
     }
 }
